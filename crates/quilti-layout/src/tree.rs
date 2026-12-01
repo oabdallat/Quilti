@@ -690,6 +690,19 @@ impl Tree {
         }
     }
 
+    /// Adds `new` as the active tab of the stack holding `member`.
+    pub fn join_stack(&mut self, new: WindowId, member: WindowId) {
+        if self.contains(new) {
+            return;
+        }
+        if let Some(n) = self.leaf_of(member)
+            && let Node::Stack { windows, active } = &mut self.slot_mut(n).node
+        {
+            windows.push(new);
+            *active = windows.len() - 1;
+        }
+    }
+
     /// Renames window `old` to `new` in place (`new` must not be in the tree).
     pub fn rename(&mut self, old: WindowId, new: WindowId) {
         if self.contains(new) {

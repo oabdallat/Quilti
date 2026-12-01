@@ -21,6 +21,26 @@ pub enum Layer {
     Hidden,
 }
 
+/// What dropping a dragged window at a point does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropKind {
+    /// Trade places with this window.
+    Swap(WindowId),
+    /// Split this window's tile and go on that side of it.
+    Beside(WindowId, Direction),
+    /// Become a tab of the stack holding this window.
+    JoinStack(WindowId),
+    /// Append to the layout's root (empty space or a gap).
+    Root,
+}
+
+/// A drop target and the rectangle to preview it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropTarget {
+    pub kind: DropKind,
+    pub preview: Rect,
+}
+
 /// A stack's tab bar, for drawing tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackInfo {
@@ -500,6 +520,94 @@ impl Workspace {
         }
     }
 
+    /// Where `dragged` would land if dropped at `point`; `None` cancels the drag.
+    pub fn drop_target(&self, dragged: WindowId, point: (i32, i32)) -> Option<DropTarget> {
+        let inside =
+            |r: Rect| point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom();
+        if !self.tiling || !inside(self.area) {
+            return None;
+        }
+        let tile = self
+            .tree
+            .tiles(self.area, self.gaps)
+            .into_iter()
+            .find(|t| inside(t.rect));
+        let Some(tile) = tile else {
+            return Some(DropTarget {
+                kind: DropKind::Root,
+                preview: self.area,
+            });
+        };
+        let target = tile.windows[tile.active];
+        if tile.windows == [dragged] {
+            return None; // over its own tile
+        }
+        let r = tile.rect;
+        if tile.stacked && point.1 < r.y + crate::TAB_BAR_HEIGHT {
+            return Some(DropTarget {
+                kind: DropKind::JoinStack(target),
+                preview: r,
+            });
+        }
+        if tile.windows.contains(&dragged) {
+            return None;
+        }
+        // Edge zones are the outer 25% of each side; the closest edge wins.
+        let fx = (point.0 - r.x) as f64 / r.w.max(1) as f64;
+        let fy = (point.1 - r.y) as f64 / r.h.max(1) as f64;
+        let edges = [
+            (fx, Direction::Left),
+            (1.0 - fx, Direction::Right),
+            (fy, Direction::Up),
+            (1.0 - fy, Direction::Down),
+        ];
+        let (dist, dir) = edges
+            .into_iter()
+            .fold((f64::MAX, Direction::Left), |a, b| if b.0 < a.0 { b } else { a });
+        if dist < 0.25 {
+            let preview = match dir {
+                Direction::Left => Rect::new(r.x, r.y, r.w / 2, r.h),
+                Direction::Right => Rect::new(r.x + r.w - r.w / 2, r.y, r.w / 2, r.h),
+                Direction::Up => Rect::new(r.x, r.y, r.w, r.h / 2),
+                Direction::Down => Rect::new(r.x, r.y + r.h - r.h / 2, r.w, r.h / 2),
+            };
+            return Some(DropTarget {
+                kind: DropKind::Beside(target, dir),
+                preview,
+            });
+        }
+        Some(DropTarget {
+            kind: DropKind::Swap(target),
+            preview: r,
+        })
+    }
+
+    /// Finishes a drag: puts `dragged` where `kind` says and focuses it.
+    pub fn drop_window(&mut self, dragged: WindowId, kind: DropKind) {
+        if !self.tiling || !self.contains(dragged) {
+            return;
+        }
+        if let DropKind::Swap(other) = kind {
+            self.swap(dragged, other);
+        } else {
+            if let DropKind::Beside(t, _) | DropKind::JoinStack(t) = kind
+                && (t == dragged || !self.tree.contains(t))
+            {
+                return;
+            }
+            // Take it out of wherever it is, then put it back in the tree.
+            self.tree.remove(dragged);
+            self.floating.retain(|f| f.id != dragged);
+            self.always_float.remove(&dragged);
+            match kind {
+                DropKind::Beside(t, dir) => self.tree.insert_beside(dragged, t, dir),
+                DropKind::JoinStack(t) => self.tree.join_stack(dragged, t),
+                _ => self.tree.insert(dragged, None, self.area, self.gaps),
+            }
+        }
+        self.focus(dragged);
+    }
+
     /// Tab bars of the stacks on this workspace.
     pub fn stacks(&self) -> Vec<StackInfo> {
         self.tree
@@ -779,6 +887,7 @@ mod tests {
         Orientation,
         Stack,
         Move(u8),
+        Drop(usize, i32, i32),
     }
 
     fn cmds() -> impl Strategy<Value = Vec<Cmd>> {
@@ -794,6 +903,7 @@ mod tests {
                 ((0usize..32), any::<bool>()).prop_map(|(i, b)| Cmd::Fullscreen(i, b)),
                 Just(Cmd::Orientation),
                 Just(Cmd::Stack),
+                ((0usize..32), (-20i32..1300), (-20i32..740)).prop_map(|(i, x, y)| Cmd::Drop(i, x, y)),
                 (0u8..4).prop_map(Cmd::Move),
             ],
             0..60,
@@ -823,6 +933,11 @@ mod tests {
                     Cmd::Fullscreen(i, on) if !ids.is_empty() => ws.set_fullscreen(pick(i), on),
                     Cmd::Orientation => ws.toggle_orientation(),
                     Cmd::Stack => ws.toggle_stack(),
+                    Cmd::Drop(i, x, y) if !ids.is_empty() => {
+                        if let Some(t) = ws.drop_target(pick(i), (x, y)) {
+                            ws.drop_window(pick(i), t.kind);
+                        }
+                    }
                     Cmd::Move(d) => { ws.move_dir(dir(d)); }
                     _ => {}
                 }
@@ -994,5 +1109,78 @@ mod tests {
         ws.add_window(w(2), false, None);
         assert!(ws.resize_focused(Direction::Left, 32));
         assert_eq!(place(&ws, 2).rect, Rect::new(612, 0, 668, 720));
+    }
+
+    // ---- drag and drop -------------------------------------------------------
+
+    #[test]
+    fn drop_on_tile_centre_swaps() {
+        let mut ws = three();
+        let t = ws.drop_target(w(1), (962, 178)).unwrap();
+        assert_eq!(t.kind, DropKind::Swap(w(2)));
+        assert_eq!(t.preview, Rect::new(644, 0, 636, 356));
+        ws.drop_window(w(1), t.kind);
+        assert_eq!(ws.describe(), "Row[2,Col[1,3]]");
+        assert_eq!(ws.focused(), Some(w(1)));
+    }
+
+    #[test]
+    fn drop_near_edge_splits_that_side() {
+        let mut ws = three();
+        let t = ws.drop_target(w(1), (650, 540)).unwrap();
+        assert_eq!(t.kind, DropKind::Beside(w(3), Direction::Left));
+        assert_eq!(t.preview, Rect::new(644, 364, 318, 356));
+        let t = ws.drop_target(w(1), (962, 5)).unwrap();
+        assert_eq!(t.kind, DropKind::Beside(w(2), Direction::Up));
+        assert_eq!(t.preview, Rect::new(644, 0, 636, 178));
+        ws.drop_window(w(1), DropKind::Beside(w(3), Direction::Left));
+        assert_eq!(ws.describe(), "Col[2,Row[1,3]]");
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn drop_on_tab_bar_joins_stack() {
+        let mut ws = with_stack();
+        let t = ws.drop_target(w(1), (900, 370)).unwrap();
+        assert_eq!(t.kind, DropKind::JoinStack(w(3)));
+        assert_eq!(t.preview, Rect::new(644, 364, 636, 356));
+        ws.drop_window(w(1), t.kind);
+        assert_eq!(ws.describe(), "Col[2,S[3,1]]");
+        assert_eq!(place(&ws, 1).layer, Layer::Tiled);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn drop_on_itself_or_outside_is_none() {
+        let ws = three();
+        assert_eq!(ws.drop_target(w(2), (962, 178)), None);
+        assert_eq!(ws.drop_target(w(2), (-50, 100)), None);
+    }
+
+    #[test]
+    fn floating_dropped_on_empty_workspace_tiles_at_root() {
+        let mut ws = ws();
+        ws.add_window(w(1), true, Some((300, 200)));
+        let t = ws.drop_target(w(1), (10, 10)).unwrap();
+        assert_eq!((t.kind, t.preview), (DropKind::Root, AREA));
+        ws.drop_window(w(1), t.kind);
+        assert_eq!(place(&ws, 1).layer, Layer::Tiled);
+        assert_eq!(place(&ws, 1).rect, AREA);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn no_drop_targets_when_tiling_off() {
+        let mut ws = ws();
+        ws.toggle_tiling();
+        ws.add_window(w(1), false, None);
+        assert_eq!(
+            ws.drop_target(w(1), (0, 0)),
+            None,
+            "with tiling off, dragging just moves the window"
+        );
+        ws.drop_window(w(1), DropKind::Root);
+        assert_eq!(place(&ws, 1).layer, Layer::Floating);
+        ws.check().unwrap();
     }
 }

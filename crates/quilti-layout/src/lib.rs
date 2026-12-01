@@ -17,4 +17,4 @@ pub use desktop::Desktop;
 pub use geometry::{Axis, Direction, Gaps, Rect};
 pub use rules::{FloatRules, WindowInfo, should_float};
 pub use tree::{Boundary, MIN_TILE, MoveOutcome, TileRect, Tree, WindowId};
-pub use workspace::{Layer, Placement, StackInfo, Workspace};
+pub use workspace::{DropKind, DropTarget, Layer, Placement, StackInfo, Workspace};
