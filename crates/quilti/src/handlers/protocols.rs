@@ -88,7 +88,7 @@ impl XdgActivationHandler for Quilti {
 impl FractionalScaleHandler for Quilti {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         let scale = self
-            .primary_output()
+            .active_output()
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
         with_states(&surface, |states| {
@@ -151,10 +151,15 @@ impl Quilti {
     /// Activation (a notification click, a link opened in a browser): switch to
     /// the window's workspace and focus it.
     fn shell_activate(&mut self, window: &smithay::desktop::Window) {
-        if let Some(id) = Self::window_id(window)
-            && let Some(ws) = self.shell.desktop.workspace_of(id)
-        {
-            self.shell.desktop.switch_to(ws);
+        if let Some(id) = Self::window_id(window) {
+            if let Some(name) = self.shell.screens.output_of(id).map(String::from) {
+                self.shell.screens.focus_output(&name);
+            }
+            if let Some(desktop) = self.shell.screens.desktop_of_mut(id)
+                && let Some(ws) = desktop.workspace_of(id)
+            {
+                desktop.switch_to(ws);
+            }
         }
         self.focus_window(window);
     }

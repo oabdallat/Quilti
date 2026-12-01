@@ -24,9 +24,7 @@ pub enum Backend {
 impl Quilti {
     /// Renders the current frame and writes it to `path` as PNG.
     pub fn screenshot(&mut self, path: &Path) -> anyhow::Result<()> {
-        let output = self
-            .primary_output()
-            .ok_or_else(|| anyhow::anyhow!("no output"))?;
+        let output = self.active_output().ok_or_else(|| anyhow::anyhow!("no output"))?;
         let (w, h, rgba) = self.capture_output(&output)?;
         crate::render::write_png(path, w, h, &rgba)
     }
@@ -38,12 +36,11 @@ impl Quilti {
     ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let mut backend = self.backend.take().ok_or_else(|| anyhow::anyhow!("no backend"))?;
         let result = match &mut backend {
-            Backend::Headless(h) => h.capture(self),
+            Backend::Headless(h) => h.capture(self, output),
             Backend::Winit(w) => w.capture(self),
             #[cfg(feature = "udev")]
             Backend::Udev(u) => u.capture(self, output),
         };
-        let _ = output;
         self.backend = Some(backend);
         result
     }

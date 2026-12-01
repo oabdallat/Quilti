@@ -90,7 +90,7 @@ where
         decor.end();
         return out;
     }
-    let upper = state.upper_layers();
+    let upper = state.upper_layers(output);
     layer_elements(output, renderer, upper, scale, &mut out);
 
     if let Some(r) = state.drop_preview {
@@ -99,8 +99,15 @@ where
         out.push(decor.solid((0, 0), rel(r.x, r.y, r.w, r.h), c).into());
     }
 
-    let ws = state.ws_ref();
-    let placements = ws.placements();
+    // This output's visible workspace; only the focused output shows focus.
+    let Some(desktop) = state.shell.screens.desktop(&output.name()) else {
+        decor.end();
+        return out;
+    };
+    let is_active = state.shell.screens.active_output() == Some(output.name().as_str());
+    let ws = desktop.current_ref();
+    let mut placements = ws.placements();
+    placements.iter_mut().for_each(|p| p.focused &= is_active);
     let stacks = ws.stacks();
     let windows: Vec<_> = state.space.elements().cloned().collect();
     for window in windows.iter().rev() {

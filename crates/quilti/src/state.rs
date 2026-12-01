@@ -90,6 +90,11 @@ pub struct Quilti {
     pub lock: crate::handlers::session_lock::LockState,
     /// Screen capture (ext-image-copy-capture).
     pub capture: crate::handlers::capture::Capture,
+    /// `[[output]]` sections of the config.
+    pub output_configs: Vec<crate::config::OutputConfig>,
+    /// Each output's wl_output global, by output name.
+    pub output_globals:
+        std::collections::HashMap<String, smithay::reexports::wayland_server::backend::GlobalId>,
 }
 
 impl Quilti {
@@ -159,6 +164,8 @@ impl Quilti {
             session_lock_state,
             lock: Default::default(),
             capture,
+            output_configs: Vec::new(),
+            output_globals: Default::default(),
         })
     }
 
@@ -205,7 +212,17 @@ impl Quilti {
         Ok(name)
     }
 
-    /// Every output's rectangle unioned; the first output is the "primary" for now.
+    /// The output with keyboard focus (where new windows open), else the first.
+    pub fn active_output(&self) -> Option<Output> {
+        let name = self.shell.screens.active_output();
+        self.space
+            .outputs()
+            .find(|o| Some(o.name().as_str()) == name)
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
+
+    /// The first output (the only one nested).
     pub fn primary_output(&self) -> Option<Output> {
         self.space.outputs().next().cloned()
     }
@@ -227,7 +244,11 @@ impl Quilti {
             )
             .map(|(s, p)| (s, p.to_f64() + origin));
         }
-        self.layer_surface_under(pos, self.upper_layers())
+        let upper = match self.space.output_under(pos).next() {
+            Some(o) => self.upper_layers(o),
+            None => &[],
+        };
+        self.layer_surface_under(pos, upper)
             .or_else(|| {
                 self.space.element_under(pos).and_then(|(window, location)| {
                     window

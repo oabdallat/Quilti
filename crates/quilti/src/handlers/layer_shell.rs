@@ -33,7 +33,7 @@ impl WlrLayerShellHandler for Quilti {
         let output = wl_output
             .as_ref()
             .and_then(Output::from_resource)
-            .or_else(|| self.primary_output());
+            .or_else(|| self.active_output());
         let Some(output) = output else {
             // Nowhere to show it (no monitor yet): the protocol says close it.
             surface.send_close();
@@ -93,25 +93,23 @@ impl Quilti {
     /// Re-arranges every output's layers and gives the tiling layout what the
     /// exclusive zones leave over.
     pub fn arrange_layers(&mut self) {
-        let Some(output) = self.primary_output() else {
-            return;
-        };
-        let Some(geo) = self.space.output_geometry(&output) else {
-            return;
-        };
-        let zone = {
-            let mut map = layer_map_for_output(&output);
-            map.arrange();
-            map.non_exclusive_zone()
-        };
-        let area = quilti_layout::Rect::new(
-            geo.loc.x + zone.loc.x,
-            geo.loc.y + zone.loc.y,
-            zone.size.w,
-            zone.size.h,
-        );
-        if self.shell.desktop.current_ref().area() != area {
-            self.shell.desktop.set_area(area);
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            let Some(geo) = self.space.output_geometry(&output) else {
+                continue;
+            };
+            let zone = {
+                let mut map = layer_map_for_output(&output);
+                map.arrange();
+                map.non_exclusive_zone()
+            };
+            let area = quilti_layout::Rect::new(
+                geo.loc.x + zone.loc.x,
+                geo.loc.y + zone.loc.y,
+                zone.size.w,
+                zone.size.h,
+            );
+            self.shell.screens.set_area(&output.name(), area);
         }
         self.apply_layout();
     }
@@ -120,7 +118,7 @@ impl Quilti {
     /// the top or overlay layer (a launcher, a lock-ish dialog), else one the
     /// user clicked (`OnDemand`).
     pub fn layer_keyboard_target(&self) -> Option<WlSurface> {
-        let output = self.primary_output()?;
+        let output = self.active_output()?;
         let map = layer_map_for_output(&output);
         let exclusive = map
             .layers()
@@ -148,17 +146,19 @@ impl Quilti {
         })
     }
 
-    /// A fullscreen window on screen hides the top layer (bars) and takes its input.
-    pub fn fullscreen_active(&self) -> bool {
-        self.ws_ref()
-            .placements()
-            .iter()
-            .any(|p| p.layer == quilti_layout::Layer::Fullscreen)
+    /// A fullscreen window on `output` hides its top layer (bars) and takes its input.
+    pub fn fullscreen_on(&self, output: &Output) -> bool {
+        self.shell.screens.desktop(&output.name()).is_some_and(|d| {
+            d.current_ref()
+                .placements()
+                .iter()
+                .any(|p| p.layer == quilti_layout::Layer::Fullscreen)
+        })
     }
 
-    /// The layers drawn above windows, topmost first.
-    pub fn upper_layers(&self) -> &'static [Layer] {
-        if self.fullscreen_active() {
+    /// The layers drawn above windows on `output`, topmost first.
+    pub fn upper_layers(&self, output: &Output) -> &'static [Layer] {
+        if self.fullscreen_on(output) {
             &[Layer::Overlay]
         } else {
             &[Layer::Overlay, Layer::Top]
@@ -192,7 +192,10 @@ impl Quilti {
     /// A click on a layer surface: `OnDemand` ones take the keyboard.
     /// Returns `true` if the click hit a layer above the windows.
     pub fn layer_click(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) -> bool {
-        let layers = self.upper_layers();
+        let Some(output) = self.space.output_under(pos).next().cloned() else {
+            return false;
+        };
+        let layers = self.upper_layers(&output);
         let Some((surface, _)) = self.layer_surface_under(pos, layers) else {
             return false;
         };

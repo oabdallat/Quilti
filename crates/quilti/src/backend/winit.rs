@@ -36,10 +36,9 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
             serial_number: "0".into(),
         },
     );
-    output.create_global::<Quilti>(&state.display_handle);
     output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
     output.set_preferred(mode);
-    state.space.map_output(&output, (0, 0));
+    state.add_output(&output);
     // KWin and other hosts grab Super shortcuts, so nested Quilti uses Alt.
     let nested_super = std::env::var("QUILTI_NESTED_MOD").is_ok_and(|m| m.eq_ignore_ascii_case("super"));
     state.bindings = crate::input::default_bindings(!nested_super);

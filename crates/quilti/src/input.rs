@@ -493,6 +493,18 @@ impl Quilti {
         if self.is_locked() {
             return None;
         }
+        // A click on another monitor moves keyboard focus there.
+        let clicked = self
+            .space
+            .output_under((p.0 as f64, p.1 as f64))
+            .next()
+            .map(|o| o.name());
+        if let Some(name) = clicked
+            && self.shell.screens.active_output() != Some(name.as_str())
+        {
+            self.shell.screens.focus_output(&name);
+            self.apply_layout();
+        }
         if self.layer_click((p.0 as f64, p.1 as f64).into()) {
             return None;
         }
@@ -596,18 +608,22 @@ impl Quilti {
 
     pub fn do_action(&mut self, action: Action) {
         tracing::debug!(?action, "action");
-        let desktop = &mut self.shell.desktop;
+        let screens = &mut self.shell.screens;
+        if let Action::Focus(d) = action {
+            screens.focus_dir(d);
+            return self.apply_layout();
+        }
+        if let Action::Move(d) = action {
+            screens.move_dir(d);
+            return self.apply_layout();
+        }
+        let desktop = screens.active_desktop_mut();
         let ws = desktop.current();
         match action {
             Action::Spawn(cmd) => crate::spawn(&cmd),
             Action::Terminal => crate::spawn(&self.terminal.clone().unwrap_or_else(terminal_command)),
             Action::Quit => self.loop_signal.stop(),
-            Action::Focus(d) => {
-                ws.focus_dir(d);
-            }
-            Action::Move(d) => {
-                ws.move_dir(d);
-            }
+            Action::Focus(_) | Action::Move(_) => {}
             Action::ToggleOrientation => ws.toggle_orientation(),
             Action::ToggleFloating => ws.toggle_float(),
             Action::ToggleTiling => ws.toggle_tiling(),
@@ -645,8 +661,24 @@ impl Quilti {
         self.apply_layout();
     }
 
+    /// Keeps the pointer on some output: inside any output it moves freely,
+    /// otherwise it stops at the edge of the output it was on.
     fn clamp_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
-        let Some(geo) = self.primary_output().and_then(|o| self.space.output_geometry(&o)) else {
+        if self.space.output_under(pos).next().is_some() {
+            return pos;
+        }
+        let current = self
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .unwrap_or(pos);
+        let output = self
+            .space
+            .output_under(current)
+            .next()
+            .cloned()
+            .or_else(|| self.primary_output());
+        let Some(geo) = output.and_then(|o| self.space.output_geometry(&o)) else {
             return pos;
         };
         let x = pos.x.clamp(geo.loc.x as f64, (geo.loc.x + geo.size.w - 1) as f64);

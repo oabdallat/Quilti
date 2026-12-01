@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use quilti_layout::{Desktop, FloatRules, Gaps, Layer, Rect, WindowId, WindowInfo, Workspace, should_float};
+use quilti_layout::{
+    FloatRules, Gaps, Layer, Placement, Rect, WindowId, WindowInfo, Workspace, should_float,
+};
 use smithay::{
     desktop::Window,
     reexports::{
@@ -22,7 +24,8 @@ use crate::state::Quilti;
 
 /// Window-management state that lives in [`Quilti`].
 pub struct Shell {
-    pub desktop: Desktop,
+    /// Every output's nine workspaces (and windows parked while there is none).
+    pub screens: quilti_layout::Screens,
     pub float_rules: FloatRules,
     /// Every toplevel we know, mapped or not.
     pub windows: Vec<Window>,
@@ -45,7 +48,7 @@ pub struct Unmapped {
 impl Default for Shell {
     fn default() -> Self {
         Shell {
-            desktop: Desktop::new(Rect::default(), Gaps::default()),
+            screens: quilti_layout::Screens::new(Gaps::default()),
             float_rules: FloatRules::default(),
             windows: Vec::new(),
             unmapped: HashMap::new(),
@@ -60,13 +63,13 @@ impl Quilti {
         window.user_data().get::<WindowId>().copied()
     }
 
-    /// The visible workspace.
+    /// The visible workspace of the focused output.
     pub fn ws(&mut self) -> &mut Workspace {
-        self.shell.desktop.current()
+        self.shell.screens.active_desktop_mut().current()
     }
 
     pub fn ws_ref(&self) -> &Workspace {
-        self.shell.desktop.current_ref()
+        self.shell.screens.active_desktop().current_ref()
     }
 
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
@@ -87,7 +90,7 @@ impl Quilti {
 
     /// Mapped = the client has shown it and it is part of the layout (on any workspace).
     pub fn is_mapped(&self, window: &Window) -> bool {
-        Self::window_id(window).is_some_and(|id| self.shell.desktop.contains(id))
+        Self::window_id(window).is_some_and(|id| self.shell.screens.contains(id))
     }
 
     pub fn has_buffer(window: &Window) -> bool {
@@ -100,14 +103,32 @@ impl Quilti {
     }
 
     /// Keeps the workspaces' area in sync with the primary output.
+    /// Outputs appeared, vanished, moved or changed size: bring the layout's
+    /// outputs in line with the space's.
     pub fn output_changed(&mut self) {
-        let Some(geo) = self.primary_output().and_then(|o| self.space.output_geometry(&o)) else {
-            return;
-        };
-        let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
-        self.shell.desktop.set_area(rect);
-        self.shell.desktop.set_output(rect);
-        // Bars' exclusive zones shrink the tiling area again (also applies the layout).
+        let outputs: Vec<(String, Rect)> = self
+            .space
+            .outputs()
+            .filter_map(|o| {
+                let geo = self.space.output_geometry(o)?;
+                Some((o.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h)))
+            })
+            .collect();
+        let gone: Vec<String> = self
+            .shell
+            .screens
+            .outputs()
+            .filter(|n| !outputs.iter().any(|(o, _)| o == n))
+            .map(String::from)
+            .collect();
+        for name in gone {
+            self.shell.screens.remove_output(&name);
+        }
+        for (name, rect) in outputs {
+            // Adds new outputs; updates the rectangle of known ones.
+            self.shell.screens.add_output(&name, rect);
+        }
+        // Bars' exclusive zones shrink each tiling area (also applies the layout).
         self.arrange_layers();
     }
 
@@ -202,8 +223,9 @@ impl Quilti {
         let Some(id) = Self::window_id(&window) else {
             return;
         };
-        if let Some(i) = self.shell.desktop.workspace_of(id) {
-            let ws = self.shell.desktop.workspace_mut(i);
+        let desktop = self.shell.screens.desktop_of_mut(id);
+        if let Some((i, desktop)) = desktop.and_then(|d| Some((d.workspace_of(id)?, d))) {
+            let ws = desktop.workspace_mut(i);
             if let Some(on) = fullscreen {
                 ws.set_fullscreen(id, on);
             }
@@ -233,7 +255,7 @@ impl Quilti {
         let id = Self::window_id(window);
         tracing::info!(id = id.map(|i| i.0), "toplevel unmapped by client");
         if let Some(id) = id {
-            self.shell.desktop.remove_window(id);
+            self.shell.screens.remove_window(id);
             self.shell.unmapped.remove(&id);
         }
         if let Some(t) = window.toplevel() {
@@ -259,7 +281,7 @@ impl Quilti {
         self.shell.windows.retain(|w| w != &window);
         self.space.unmap_elem(&window);
         if let Some(id) = id {
-            self.shell.desktop.remove_window(id);
+            self.shell.screens.remove_window(id);
             self.shell.unmapped.remove(&id);
         }
         self.apply_layout();
@@ -269,11 +291,21 @@ impl Quilti {
     /// configure size and states, position, stacking order, which windows are
     /// shown at all, and keyboard focus.
     pub fn apply_layout(&mut self) {
-        let placements = self.ws_ref().placements();
+        // Every output shows its current workspace; only the focused output's
+        // focused window is "activated".
+        let active = self.shell.screens.active_output().map(String::from);
+        let mut placements: Vec<(Placement, bool)> = Vec::new();
+        for (name, _, desktop) in self.shell.screens.iter() {
+            let ws = desktop.current_ref();
+            for mut p in ws.placements() {
+                p.focused &= active.as_deref() == Some(name);
+                placements.push((p, ws.is_always_float(p.id) && p.layer == Layer::Floating));
+            }
+        }
         let visible: Vec<WindowId> = placements
             .iter()
-            .filter(|p| p.layer != Layer::Hidden)
-            .map(|p| p.id)
+            .filter(|(p, _)| p.layer != Layer::Hidden)
+            .map(|(p, _)| p.id)
             .collect();
         // Hide windows that are not on screen (other workspaces, inactive tabs).
         let shown: Vec<Window> = self.space.elements().cloned().collect();
@@ -282,7 +314,7 @@ impl Quilti {
                 self.space.unmap_elem(&w);
             }
         }
-        for p in &placements {
+        for (p, self_sized) in &placements {
             let Some(window) = self.window_by_id(p.id) else {
                 continue;
             };
@@ -290,9 +322,9 @@ impl Quilti {
                 continue;
             };
             // Dialogs and other always-floating windows keep the size they chose.
-            let self_sized = p.layer == Layer::Floating && self.ws_ref().is_always_float(p.id);
-            let content = self.content_rect(p.id, p.rect, p.layer, self.ws_ref().in_stack(p.id));
-            configure(toplevel, content, p.layer, p.focused, self_sized);
+            let stacked = self.in_stack_anywhere(p.id);
+            let content = self.content_rect(p.id, p.rect, p.layer, stacked);
+            configure(toplevel, content, p.layer, p.focused, *self_sized);
             if p.layer != Layer::Hidden {
                 let geo = window.geometry();
                 self.space.map_element(
@@ -302,18 +334,34 @@ impl Quilti {
                 );
             }
         }
-        for p in placements.iter().filter(|p| p.layer != Layer::Hidden) {
+        for (p, _) in placements.iter().filter(|(p, _)| p.layer != Layer::Hidden) {
             if let Some(window) = self.window_by_id(p.id) {
                 self.space.raise_element(&window, false);
             }
         }
+        // The focused output's windows go on top (where outputs overlap).
+        if let Some(id) = self.ws_ref().focused()
+            && let Some(window) = self.window_by_id(id)
+            && self.space.elements().any(|w| w == &window)
+        {
+            self.space.raise_element(&window, false);
+        }
         self.sync_keyboard_focus();
+    }
+
+    /// Whether `id` is a tab of a stack, on whichever output it lives.
+    fn in_stack_anywhere(&self, id: WindowId) -> bool {
+        self.shell
+            .screens
+            .iter()
+            .any(|(_, _, d)| d.current_ref().contains(id) && d.current_ref().in_stack(id))
+            || self.ws_ref().in_stack(id)
     }
 
     fn sync_keyboard_focus(&mut self) {
         let lock = self
             .is_locked()
-            .then(|| self.primary_output().and_then(|o| self.lock_surface(&o)));
+            .then(|| self.active_output().and_then(|o| self.lock_surface(&o)));
         let target = lock.unwrap_or_else(|| {
             self.layer_keyboard_target().or_else(|| {
                 self.ws_ref()
@@ -335,7 +383,7 @@ impl Quilti {
     pub fn has_title_bar(&self, id: WindowId, layer: Layer) -> bool {
         self.shell.ssd.contains(&id)
             && matches!(layer, Layer::Tiled | Layer::Floating | Layer::Maximized)
-            && !self.ws_ref().in_stack(id)
+            && !self.in_stack_anywhere(id)
     }
 
     /// The part of a placement the client draws in (below our title bar).

@@ -35,7 +35,7 @@ impl OutputCaptureSourceHandler for Quilti {
     }
 }
 
-fn source_output(source: &ImageCaptureSource) -> Option<Output> {
+pub fn source_output(source: &ImageCaptureSource) -> Option<Output> {
     source.user_data().get::<WeakOutput>()?.upgrade()
 }
 

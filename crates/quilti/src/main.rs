@@ -6,6 +6,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod outputs;
 mod process;
 mod render;
 mod shell;

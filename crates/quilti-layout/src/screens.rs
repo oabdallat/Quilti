@@ -18,13 +18,6 @@ struct Screen {
     desktop: Desktop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Parked {
-    id: WindowId,
-    workspace: usize,
-    float: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct Screens {
     screens: Vec<Screen>,
@@ -32,8 +25,18 @@ pub struct Screens {
     gaps: Gaps,
     /// Home output of windows that were moved off an unplugged output.
     home: HashMap<WindowId, String>,
-    parked: Vec<Parked>,
+    /// Windows while no output exists (also new windows opened then, e.g. by
+    /// autostart before the first monitor is lit).
+    parked: Desktop,
 }
+
+/// Nominal size for the parked desktop: windows get a sane configure.
+const PARKED_AREA: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 1280,
+    h: 720,
+};
 
 impl Screens {
     pub fn new(gaps: Gaps) -> Screens {
@@ -42,7 +45,7 @@ impl Screens {
             active: 0,
             gaps,
             home: HashMap::new(),
-            parked: Vec::new(),
+            parked: Desktop::new(PARKED_AREA, gaps),
         }
     }
 
@@ -72,14 +75,21 @@ impl Screens {
         if self.screens.len() == 1 {
             self.active = 0;
         }
-        for p in std::mem::take(&mut self.parked) {
-            self.screens[new]
-                .desktop
-                .workspace_mut(p.workspace)
-                .add_window(p.id, p.float, None);
-            if self.home.get(&p.id).is_some_and(|h| h == name) {
-                self.home.remove(&p.id);
+        let parked = std::mem::replace(&mut self.parked, Desktop::new(PARKED_AREA, self.gaps));
+        for w in 0..parked.len() {
+            let ws = parked.workspace(w);
+            for id in ws.windows() {
+                self.screens[new]
+                    .desktop
+                    .workspace_mut(w)
+                    .add_window(id, ws.is_floating(id), None);
+                if self.home.get(&id).is_some_and(|h| h == name) {
+                    self.home.remove(&id);
+                }
             }
+        }
+        if parked.active() != 0 {
+            self.screens[new].desktop.switch_to(parked.active());
         }
         let returning: Vec<WindowId> = self
             .home
@@ -124,14 +134,11 @@ impl Screens {
             for id in ws.windows() {
                 let float = ws.is_floating(id);
                 self.home.entry(id).or_insert_with(|| name.to_string());
-                match self.screens.first_mut() {
-                    Some(target) => target.desktop.workspace_mut(w).add_window(id, float, None),
-                    None => self.parked.push(Parked {
-                        id,
-                        workspace: w,
-                        float,
-                    }),
-                }
+                let target = match self.screens.first_mut() {
+                    Some(target) => &mut target.desktop,
+                    None => &mut self.parked,
+                };
+                target.workspace_mut(w).add_window(id, float, None);
             }
         }
     }
@@ -170,12 +177,36 @@ impl Screens {
         }
     }
 
-    pub fn active_desktop(&self) -> Option<&Desktop> {
-        self.screens.get(self.active).map(|s| &s.desktop)
+    /// The focused output's desktop (the parked one while there is no output).
+    pub fn active_desktop(&self) -> &Desktop {
+        self.screens.get(self.active).map_or(&self.parked, |s| &s.desktop)
     }
 
-    pub fn active_desktop_mut(&mut self) -> Option<&mut Desktop> {
-        self.screens.get_mut(self.active).map(|s| &mut s.desktop)
+    pub fn active_desktop_mut(&mut self) -> &mut Desktop {
+        match self.screens.get_mut(self.active) {
+            Some(s) => &mut s.desktop,
+            None => &mut self.parked,
+        }
+    }
+
+    /// Every output's name, full rectangle and desktop.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Rect, &Desktop)> {
+        self.screens.iter().map(|s| (s.name.as_str(), s.rect, &s.desktop))
+    }
+
+    /// The desktop holding `id`, parked included.
+    pub fn desktop_of_mut(&mut self, id: WindowId) -> Option<&mut Desktop> {
+        if self.parked.contains(id) {
+            return Some(&mut self.parked);
+        }
+        self.screens
+            .iter_mut()
+            .find(|s| s.desktop.contains(id))
+            .map(|s| &mut s.desktop)
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        self.parked.contains(id) || self.screens.iter().any(|s| s.desktop.contains(id))
     }
 
     pub fn desktop(&self, name: &str) -> Option<&Desktop> {
@@ -200,7 +231,7 @@ impl Screens {
     }
 
     pub fn is_parked(&self, id: WindowId) -> bool {
-        self.parked.iter().any(|p| p.id == id)
+        self.parked.contains(id)
     }
 
     pub fn remove_window(&mut self, id: WindowId) {
@@ -208,7 +239,7 @@ impl Screens {
             s.desktop.remove_window(id);
         }
         self.home.remove(&id);
-        self.parked.retain(|p| p.id != id);
+        self.parked.remove_window(id);
     }
 
     /// The nearest output beyond the active one's edge in `dir`, overlapping it
@@ -238,10 +269,7 @@ impl Screens {
 
     /// Focus in `dir`; past the workspace's edge, focus the neighbouring output.
     pub fn focus_dir(&mut self, dir: Direction) -> bool {
-        let Some(desktop) = self.active_desktop_mut() else {
-            return false;
-        };
-        if desktop.current().focus_dir(dir) {
+        if self.active_desktop_mut().current().focus_dir(dir) {
             return true;
         }
         match self.neighbour(dir) {
@@ -256,10 +284,10 @@ impl Screens {
     /// Move in `dir`; at the workspace's edge the window goes to the
     /// neighbouring output's visible workspace and focus follows it.
     pub fn move_dir(&mut self, dir: Direction) -> MoveOutcome {
-        let Some(desktop) = self.active_desktop_mut() else {
-            return MoveOutcome::AtEdge;
-        };
-        let ws = desktop.current();
+        if self.screens.is_empty() {
+            return self.parked.current().move_dir(dir);
+        }
+        let ws = self.active_desktop_mut().current();
         let Some(id) = ws.focused() else {
             return MoveOutcome::AtEdge;
         };
@@ -290,9 +318,12 @@ impl Screens {
                 }
             }
         }
-        for p in &self.parked {
-            if !seen.insert(p.id) {
-                return Err(format!("{:?} parked and shown", p.id));
+        self.parked.check().map_err(|e| format!("parked: {e}"))?;
+        for w in 0..self.parked.len() {
+            for id in self.parked.workspace(w).windows() {
+                if !seen.insert(id) {
+                    return Err(format!("{id:?} parked and shown"));
+                }
             }
         }
         if !self.screens.is_empty() && self.active >= self.screens.len() {
@@ -394,6 +425,15 @@ mod tests {
     }
 
     #[test]
+    fn window_opened_before_any_output_appears_on_first() {
+        let mut s = Screens::new(Gaps::default());
+        s.active_desktop_mut().current().add_window(w(3), false, None);
+        s.add_output("eDP-1", LEFT);
+        assert_eq!(s.output_of(w(3)), Some("eDP-1"));
+        s.check().unwrap();
+    }
+
+    #[test]
     fn focus_crosses_output_at_edge() {
         let mut s = two();
         add(&mut s, "eDP-1", 0, 1, false);
@@ -413,7 +453,7 @@ mod tests {
         assert_eq!(s.move_dir(Direction::Right), MoveOutcome::Moved);
         assert_eq!(s.output_of(w(1)), Some("HDMI-A-1"));
         assert_eq!(s.active_output(), Some("HDMI-A-1"), "focus follows the window");
-        assert_eq!(s.active_desktop().unwrap().current_ref().focused(), Some(w(1)));
+        assert_eq!(s.active_desktop().current_ref().focused(), Some(w(1)));
         s.check().unwrap();
     }
 
@@ -428,10 +468,10 @@ mod tests {
                 match op {
                     0 => s.add_output(names[o], rects[o]),
                     1 => s.remove_output(names[o]),
-                    2 => if let Some(d) = s.active_desktop_mut() {
-                        d.workspace_mut(ws).add_window(w(next), f, None);
+                    2 => {
+                        s.active_desktop_mut().workspace_mut(ws).add_window(w(next), f, None);
                         next += 1;
-                    },
+                    }
                     3 => { s.focus_dir(if f { Direction::Right } else { Direction::Down }); }
                     4 => { s.move_dir(if f { Direction::Left } else { Direction::Up }); }
                     5 => s.remove_window(w((ws + 1) as u64)),

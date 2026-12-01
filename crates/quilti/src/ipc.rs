@@ -37,7 +37,28 @@ pub enum Request {
     Screenshot {
         path: PathBuf,
     },
+    /// Plug (`add`) or unplug (`remove`) a virtual monitor (headless, test hooks).
+    #[cfg(feature = "test-hooks")]
+    TestOutput {
+        op: String,
+        name: String,
+        #[serde(default)]
+        w: i32,
+        #[serde(default)]
+        h: i32,
+    },
     Quit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// 1-based visible workspace.
+    pub workspace: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +98,9 @@ pub struct TreeInfo {
     pub keyboard_focus: Option<String>,
     /// A screen locker holds the session.
     pub locked: bool,
+    /// The focused output.
+    pub output: Option<String>,
+    pub outputs: Vec<OutputInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,6 +239,17 @@ impl Quilti {
                 },
             },
             #[cfg(feature = "test-hooks")]
+            Request::TestOutput { op, name, w, h } => match op.as_str() {
+                "add" if w > 0 && h > 0 => {
+                    self.headless_add_output(&name, (w, h));
+                    Reply::Ok
+                }
+                "remove" if self.headless_remove_output(&name) => Reply::Ok,
+                _ => Reply::Error {
+                    message: format!("test_output: bad request {op} {name}"),
+                },
+            },
+            #[cfg(feature = "test-hooks")]
             Request::TestInput { events } => {
                 for e in events {
                     match e {
@@ -285,9 +320,23 @@ impl Quilti {
                     })
             });
         TreeInfo {
+            output: self.shell.screens.active_output().map(String::from),
+            outputs: self
+                .shell
+                .screens
+                .iter()
+                .map(|(name, r, d)| OutputInfo {
+                    name: name.to_string(),
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    workspace: d.active() + 1,
+                })
+                .collect(),
             locked: self.is_locked(),
             keyboard_focus,
-            workspace: self.shell.desktop.active() + 1,
+            workspace: self.shell.screens.active_desktop().active() + 1,
             tiling: ws.tiling(),
             focused: ws.focused().map(|id| id.0),
             layout: ws.describe(),

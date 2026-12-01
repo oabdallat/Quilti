@@ -208,7 +208,11 @@ impl Quilti {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(output) = self.primary_output() else {
+        let output = self
+            .window_for_surface(&root)
+            .and_then(|w| self.space.outputs_for_element(&w).first().cloned())
+            .or_else(|| self.active_output());
+        let Some(output) = output else {
             return;
         };
         let Some(output_geo) = self.space.output_geometry(&output) else {

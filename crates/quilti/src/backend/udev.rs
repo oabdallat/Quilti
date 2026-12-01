@@ -53,7 +53,7 @@ use smithay_drm_extras::{
 use super::{
     Backend,
     cursor::{CursorChoice, CursorImage, CursorKind, cursor_choice},
-    modes::{ModeInfo, choose_mode},
+    modes::{ModeInfo, choose_mode_with},
 };
 use crate::{
     render::{self, DecorCache, QuiltiElement},
@@ -252,18 +252,19 @@ impl Quilti {
                 preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
             })
             .collect();
-        let Some(index) = choose_mode(&infos) else {
+        let cfg = self.output_configs.iter().find(|c| c.name == name).cloned();
+        if cfg.as_ref().is_some_and(|c| !c.enabled) {
+            tracing::info!(%name, "monitor disabled in config");
+            return;
+        }
+        let wanted = cfg
+            .and_then(|c| c.mode)
+            .and_then(|m| crate::config::parse_mode(&m));
+        let Some(index) = choose_mode_with(&infos, wanted) else {
             tracing::warn!(%name, "connector has no usable mode; skipping");
             return;
         };
         let drm_mode = modes[index];
-        let x = self
-            .space
-            .outputs()
-            .filter_map(|o| self.space.output_geometry(o))
-            .map(|g| g.loc.x + g.size.w)
-            .max();
-        let dh = self.display_handle.clone();
         let Some(u) = self.udev() else { return };
         let device = u.manager.device();
         let info = display_info::for_connector(device, connector.handle());
@@ -280,15 +281,8 @@ impl Quilti {
             },
         );
         let wl_mode = WlMode::from(drm_mode);
-        let position = (x.unwrap_or(0), 0);
-        output.create_global::<Quilti>(&dh);
         output.set_preferred(wl_mode);
-        output.change_current_state(
-            Some(wl_mode),
-            Some(Transform::Normal),
-            None,
-            Some(position.into()),
-        );
+        output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, None);
         let planes = device.planes(&crtc).ok();
         let drm = u
             .manager
@@ -318,7 +312,8 @@ impl Quilti {
                 pending: false,
             },
         );
-        self.space.map_output(&output, position);
+        // Global, configured scale/position (or right of the others), workspaces.
+        self.add_output(&output);
         self.loop_handle.insert_idle(move |state| state.udev_render(crtc));
     }
 
@@ -326,7 +321,7 @@ impl Quilti {
         let Some(u) = self.udev() else { return };
         if let Some(surface) = u.surfaces.remove(&crtc) {
             tracing::info!(name = surface.output.name(), "monitor off");
-            self.space.unmap_output(&surface.output);
+            self.remove_output(&surface.output);
         }
     }
 
