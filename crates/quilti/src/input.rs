@@ -510,8 +510,8 @@ impl Quilti {
         }
         match self.decoration_at(p) {
             Some(DecorHit::Close(id)) => {
-                if let Some(t) = self.window_by_id(id).and_then(|w| w.toplevel().cloned()) {
-                    t.send_close();
+                if let Some(w) = self.window_by_id(id) {
+                    crate::shell::close_window(&w);
                 }
                 return None;
             }
@@ -631,8 +631,8 @@ impl Quilti {
             Action::Fullscreen => ws.toggle_fullscreen(),
             Action::ToggleStacking => ws.toggle_stack(),
             Action::Close => {
-                if let Some(t) = self.focused_window().and_then(|w| w.toplevel().cloned()) {
-                    t.send_close();
+                if let Some(w) = self.focused_window() {
+                    crate::shell::close_window(&w);
                 }
             }
             Action::Workspace(i) => desktop.switch_to(i),

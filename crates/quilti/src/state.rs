@@ -95,6 +95,10 @@ pub struct Quilti {
     /// Each output's wl_output global, by output name.
     pub output_globals:
         std::collections::HashMap<String, smithay::reexports::wayland_server::backend::GlobalId>,
+    /// X11 apps.
+    pub xwayland: crate::xwayland::Xwayland,
+    /// Started as a login session (`--session`).
+    pub session: bool,
 }
 
 impl Quilti {
@@ -117,6 +121,7 @@ impl Quilti {
 
         let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
         let capture = crate::handlers::capture::Capture::new(&dh);
+        let xwayland = crate::xwayland::Xwayland::new(&dh);
         let session_lock_state =
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
@@ -166,6 +171,8 @@ impl Quilti {
             capture,
             output_configs: Vec::new(),
             output_globals: Default::default(),
+            xwayland,
+            session: false,
         })
     }
 

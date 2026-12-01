@@ -92,6 +92,21 @@ where
     }
     let upper = state.upper_layers(output);
     layer_elements(output, renderer, upper, scale, &mut out);
+    // X11 menus and tooltips, where they asked to be.
+    for window in state.xwayland.overlays.iter().rev() {
+        if let Some(loc) = state.space.element_location(window) {
+            let loc = (loc - out_geo.loc).to_physical_precise_round(scale);
+            let elements: Vec<QuiltiElement<R>> =
+                smithay::backend::renderer::element::AsRenderElements::render_elements(
+                    window,
+                    renderer,
+                    loc,
+                    scale.into(),
+                    1.0,
+                );
+            out.extend(elements);
+        }
+    }
 
     if let Some(r) = state.drop_preview {
         let a = state.accent;

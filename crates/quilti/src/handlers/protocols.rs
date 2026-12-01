@@ -77,7 +77,7 @@ impl XdgActivationHandler for Quilti {
         let window = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface()) == Some(&surface))
+            .find(|w| crate::shell::window_surface(w).as_ref() == Some(&surface))
             .cloned();
         if let Some(window) = window {
             self.shell_activate(&window);

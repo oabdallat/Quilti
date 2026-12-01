@@ -31,7 +31,7 @@ use smithay::{
 use crate::state::Quilti;
 
 impl SeatHandler for Quilti {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = crate::focus::KbFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -43,15 +43,47 @@ impl SeatHandler for Quilti {
         self.cursor_status = image;
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&crate::focus::KbFocus>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        let client = focused
+            .and_then(|f| f.surface())
+            .and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
     }
 }
 
 impl SelectionHandler for Quilti {
     type SelectionUserData = ();
+
+    /// A Wayland app copied something: offer it to X11 apps too.
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(wm) = self.xwayland.wm.as_mut()
+            && let Err(err) = wm.new_selection(ty, source.map(|s| s.mime_types()))
+        {
+            tracing::warn!(?err, ?ty, "offering the clipboard to X11");
+        }
+    }
+
+    /// A Wayland app pastes what an X11 app copied.
+    fn send_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        if let Some(wm) = self.xwayland.wm.as_mut()
+            && let Err(err) = wm.send_selection(ty, mime_type, fd)
+        {
+            tracing::warn!(?err, "reading the X11 clipboard");
+        }
+    }
 }
 
 impl DataDeviceHandler for Quilti {

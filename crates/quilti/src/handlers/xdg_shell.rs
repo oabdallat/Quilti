@@ -52,7 +52,7 @@ impl XdgShellHandler for Quilti {
         if self.window_for_surface(&root).is_none() && self.layer_namespace(&root).is_none() {
             return;
         }
-        let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
+        let Ok(mut grab) = self.popups.grab_popup(root.into(), kind, &seat, serial) else {
             return;
         };
         if let Some(keyboard) = seat.get_keyboard() {

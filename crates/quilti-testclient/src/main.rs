@@ -5,6 +5,7 @@
 
 mod layer;
 mod lock;
+mod x11;
 
 use std::{num::NonZeroU32, time::Duration};
 
@@ -108,6 +109,9 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--x11") {
+        return x11::run();
+    }
     if std::env::args().any(|a| a == "--layer") {
         let conn = Connection::connect_to_env().expect("connect to compositor");
         let (globals, queue) = registry_queue_init(&conn).expect("registry");

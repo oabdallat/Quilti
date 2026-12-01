@@ -101,6 +101,8 @@ pub struct TreeInfo {
     /// The focused output.
     pub output: Option<String>,
     pub outputs: Vec<OutputInfo>,
+    /// XWayland's X display (`:N`) once it is ready.
+    pub xdisplay: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,6 +306,7 @@ impl Quilti {
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
+            .and_then(|f| f.surface())
             .and_then(|s| {
                 if self.is_lock_surface(&s) {
                     return Some("lock".to_string());
@@ -314,12 +317,13 @@ impl Quilti {
                         self.shell
                             .windows
                             .iter()
-                            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == s))
+                            .find(|w| crate::shell::window_surface(w).as_ref() == Some(&s))
                             .and_then(Quilti::window_id)
                             .map(|id| format!("window:{}", id.0))
                     })
             });
         TreeInfo {
+            xdisplay: self.xwayland.display.map(|n| format!(":{n}")),
             output: self.shell.screens.active_output().map(String::from),
             outputs: self
                 .shell

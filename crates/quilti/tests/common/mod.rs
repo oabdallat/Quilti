@@ -47,6 +47,15 @@ impl Session {
     }
 
     pub fn start_with(args: &[&str]) -> Session {
+        Self::start_inner(args, false)
+    }
+
+    /// A session that also runs XWayland (other tests skip it: it is slow).
+    pub fn start_x11() -> Session {
+        Self::start_inner(&["--socket", "quilti-test"], true)
+    }
+
+    fn start_inner(args: &[&str], x11: bool) -> Session {
         let runtime_dir = tempfile::tempdir().expect("tempdir");
         std::fs::set_permissions(
             runtime_dir.path(),
@@ -60,6 +69,8 @@ impl Session {
             // Never read the developer's real config.
             .env("XDG_CONFIG_HOME", runtime_dir.path().join("config"))
             .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .envs((!x11).then_some(("QUILTI_NO_XWAYLAND", "1")))
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -135,8 +146,34 @@ impl Session {
     }
 
     pub fn client(&mut self, args: &[&str]) -> u32 {
+        self.client_env(args, &[])
+    }
+
+    /// The X display XWayland serves for this session (`None` if it never
+    /// became ready, e.g. Xwayland is not installed).
+    pub fn xdisplay(&self) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(d) = self.tree()["xdisplay"].as_str() {
+                return Some(d.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// An X11 test client (`--x11` mode) on this session's XWayland.
+    pub fn x11_client(&mut self, args: &[&str]) -> u32 {
+        let display = self.xdisplay().expect("XWayland ready");
+        let mut all = vec!["--x11"];
+        all.extend_from_slice(args);
+        self.client_env(&all, &[("DISPLAY", &display)])
+    }
+
+    pub fn client_env(&mut self, args: &[&str], env: &[(&str, &str)]) -> u32 {
         let child = Command::new(testclient_bin())
             .args(args)
+            .envs(env.iter().copied())
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("WAYLAND_DISPLAY", &self.socket)
             .stdout(Stdio::piped())

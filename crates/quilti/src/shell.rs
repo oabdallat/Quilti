@@ -76,7 +76,7 @@ impl Quilti {
         self.shell
             .windows
             .iter()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .find(|w| window_surface(w).as_ref() == Some(surface))
             .cloned()
     }
 
@@ -94,11 +94,9 @@ impl Quilti {
     }
 
     pub fn has_buffer(window: &Window) -> bool {
-        window.toplevel().is_some_and(|t| {
-            smithay::backend::renderer::utils::with_renderer_surface_state(t.wl_surface(), |s| {
-                s.buffer().is_some()
-            })
-            .unwrap_or(false)
+        window_surface(window).is_some_and(|s| {
+            smithay::backend::renderer::utils::with_renderer_surface_state(&s, |s| s.buffer().is_some())
+                .unwrap_or(false)
         })
     }
 
@@ -310,6 +308,9 @@ impl Quilti {
         // Hide windows that are not on screen (other workspaces, inactive tabs).
         let shown: Vec<Window> = self.space.elements().cloned().collect();
         for w in shown {
+            if self.xwayland.overlays.contains(&w) {
+                continue;
+            }
             if !Self::window_id(&w).is_some_and(|id| visible.contains(&id)) {
                 self.space.unmap_elem(&w);
             }
@@ -318,13 +319,14 @@ impl Quilti {
             let Some(window) = self.window_by_id(p.id) else {
                 continue;
             };
-            let Some(toplevel) = window.toplevel() else {
-                continue;
-            };
             // Dialogs and other always-floating windows keep the size they chose.
             let stacked = self.in_stack_anywhere(p.id);
             let content = self.content_rect(p.id, p.rect, p.layer, stacked);
-            configure(toplevel, content, p.layer, p.focused, *self_sized);
+            if let Some(toplevel) = window.toplevel() {
+                configure(toplevel, content, p.layer, p.focused, *self_sized);
+            } else if let Some(x11) = window.x11_surface() {
+                configure_x11(x11, content, p.layer, p.focused, *self_sized);
+            }
             if p.layer != Layer::Hidden {
                 let geo = window.geometry();
                 self.space.map_element(
@@ -359,15 +361,18 @@ impl Quilti {
     }
 
     fn sync_keyboard_focus(&mut self) {
-        let lock = self
-            .is_locked()
-            .then(|| self.active_output().and_then(|o| self.lock_surface(&o)));
+        use crate::focus::KbFocus;
+        let lock = self.is_locked().then(|| {
+            self.active_output()
+                .and_then(|o| self.lock_surface(&o))
+                .map(KbFocus::Wl)
+        });
         let target = lock.unwrap_or_else(|| {
-            self.layer_keyboard_target().or_else(|| {
+            self.layer_keyboard_target().map(KbFocus::Wl).or_else(|| {
                 self.ws_ref()
                     .focused()
                     .and_then(|id| self.window_by_id(id))
-                    .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+                    .and_then(|w| window_focus(&w))
             })
         });
         let Some(keyboard) = self.seat.get_keyboard() else {
@@ -453,8 +458,85 @@ fn configure(toplevel: &ToplevelSurface, rect: Rect, layer: Layer, focused: bool
     }
 }
 
+/// The Wayland surface of a window (an X11 window's once XWayland associated it).
+pub fn window_surface(window: &Window) -> Option<WlSurface> {
+    use smithay::wayland::seat::WaylandFocus;
+    window.wl_surface().map(std::borrow::Cow::into_owned)
+}
+
+/// What the keyboard focuses for this window.
+pub fn window_focus(window: &Window) -> Option<crate::focus::KbFocus> {
+    use crate::focus::KbFocus;
+    if let Some(x) = window.x11_surface() {
+        // Not before XWayland tied it to a surface (keys would go nowhere).
+        return x
+            .wl_surface()
+            .is_some()
+            .then(|| KbFocus::X11(Box::new(x.clone())));
+    }
+    window.toplevel().map(|t| KbFocus::Wl(t.wl_surface().clone()))
+}
+
+/// Asks a window to close (xdg close, or WM_DELETE_WINDOW for X11).
+pub fn close_window(window: &Window) {
+    if let Some(t) = window.toplevel() {
+        t.send_close();
+    } else if let Some(x) = window.x11_surface()
+        && let Err(err) = x.close()
+    {
+        tracing::warn!(?err, "closing X11 window");
+    }
+}
+
+/// Places an X11 window: geometry plus the EWMH states.
+fn configure_x11(
+    x: &smithay::xwayland::X11Surface,
+    rect: Rect,
+    layer: Layer,
+    focused: bool,
+    self_sized: bool,
+) {
+    let size = if self_sized {
+        x.geometry().size
+    } else {
+        (rect.w, rect.h).into()
+    };
+    let geo = smithay::utils::Rectangle::new((rect.x, rect.y).into(), size);
+    let _ = x.set_maximized(layer == Layer::Maximized);
+    let _ = x.set_fullscreen(layer == Layer::Fullscreen);
+    let _ = x.set_activated(focused);
+    if x.geometry() != geo
+        && let Err(err) = x.configure(geo)
+    {
+        tracing::debug!(?err, "configuring X11 window");
+    }
+}
+
+/// What the layout needs to know about an X11 window to place it.
+fn x11_window_info(x: &smithay::xwayland::X11Surface) -> WindowInfo {
+    use smithay::xwayland::xwm::WmWindowType as T;
+    let size = |s: Option<smithay::utils::Size<i32, smithay::utils::Logical>>| {
+        s.filter(|s| s.w > 0 || s.h > 0).map(|s| (s.w, s.h))
+    };
+    let kind_floats = matches!(
+        x.window_type(),
+        Some(T::Dialog | T::Utility | T::Toolbar | T::Splash | T::Menu | T::PopupMenu | T::DropdownMenu)
+    );
+    WindowInfo {
+        app_id: x.class(),
+        title: x.title(),
+        has_parent: x.is_transient_for().is_some() || kind_floats,
+        modal: x.is_modal(),
+        min_size: size(x.min_size()),
+        max_size: size(x.max_size()),
+    }
+}
+
 /// What the layout needs to know about a toplevel to place it.
 pub fn window_info(window: &Window) -> WindowInfo {
+    if let Some(x) = window.x11_surface() {
+        return x11_window_info(x);
+    }
     let Some(t) = window.toplevel() else {
         return WindowInfo::default();
     };
