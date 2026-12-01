@@ -182,11 +182,26 @@ fn xwayland_crash_removes_its_windows() {
     until("x11 window tiled", || {
         by_app(&s, "xapp").is_some_and(|w| w["x"] == 644)
     });
-    let killed = std::process::Command::new("pkill")
-        .args(["-KILL", "-f", &format!("Xwayland {display} ")])
+    // Find this session's Xwayland in /proc (no pkill in minimal containers).
+    let pid = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+            let args: Vec<String> = cmd
+                .split(|b| *b == 0)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let is_ours =
+                args.first().is_some_and(|a| a.ends_with("Xwayland")) && args.iter().any(|a| *a == display);
+            is_ours.then(|| e.file_name().to_string_lossy().into_owned())
+        })
+        .expect("found the Xwayland process");
+    let killed = std::process::Command::new("sh")
+        .args(["-c", &format!("kill -9 {pid}")])
         .status()
         .unwrap();
-    assert!(killed.success(), "found the Xwayland process");
+    assert!(killed.success());
     until("ghost tile gone", || s.tree()["layout"] == "1");
     assert!(s.is_alive());
     until("a whole again", || {
