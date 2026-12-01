@@ -46,27 +46,41 @@ impl Quilti {
         let id = WindowId(self.next_window_id);
         self.next_window_id += 1;
         window.user_data().insert_if_missing(|| id);
+        self.prepare_toplevel(&window);
+        tracing::info!(id = id.0, "new toplevel");
+        self.pending.0.push(window);
+    }
+
+    /// Sets the pending configure state a window gets before it maps.
+    fn prepare_toplevel(&self, window: &Window) {
         if let (Some(toplevel), Some(area)) = (window.toplevel(), self.work_area()) {
             toplevel.with_pending_state(|s| {
                 s.size = Some(area.size);
                 s.states.set(xdg_toplevel::State::Maximized);
             });
         }
-        tracing::info!(id = id.0, "new toplevel");
-        self.pending.0.push(window);
     }
 
-    /// Moves a pending window into the space once it has content.
-    pub fn map_if_ready(&mut self, window: &Window) {
-        let Some(pos) = self.pending.0.iter().position(|w| w == window) else {
-            return;
-        };
-        let has_buffer = window.toplevel().is_some_and(|t| {
+    pub fn is_mapped(&self, window: &Window) -> bool {
+        self.space.elements().any(|w| w == window)
+    }
+
+    pub fn has_buffer(window: &Window) -> bool {
+        window.toplevel().is_some_and(|t| {
             smithay::backend::renderer::utils::with_renderer_surface_state(t.wl_surface(), |s| {
                 s.buffer().is_some()
             })
             .unwrap_or(false)
-        });
+        })
+    }
+
+    /// Moves a pending window into the space once it has content, or back out of
+    /// it when the client unmapped it by attaching a null buffer.
+    pub fn map_if_ready(&mut self, window: &Window) {
+        let has_buffer = Self::has_buffer(window);
+        let Some(pos) = self.pending.0.iter().position(|w| w == window) else {
+            return;
+        };
         if !has_buffer {
             return;
         }
@@ -74,6 +88,31 @@ impl Quilti {
         let loc = self.work_area().map(|a| a.loc).unwrap_or_default();
         self.space.map_element(window.clone(), loc, true);
         self.focus_window(Some(&window));
+    }
+
+    /// The client hid its window (e.g. minimised to tray). Per xdg-shell it must
+    /// start over with a bufferless commit, which we answer with a fresh configure.
+    pub fn unmap_by_client(&mut self, window: &Window) {
+        tracing::info!(
+            id = Self::window_id(window).map(|i| i.0),
+            "toplevel unmapped by client"
+        );
+        self.space.unmap_elem(window);
+        if let Some(t) = window.toplevel() {
+            with_states(t.wl_surface(), |states| {
+                if let Some(mut data) = states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|d| d.lock().ok())
+                {
+                    data.initial_configure_sent = false;
+                }
+            });
+        }
+        self.prepare_toplevel(window);
+        self.pending.0.push(window.clone());
+        let next = self.space.elements().last().cloned();
+        self.focus_window(next.as_ref());
     }
 
     pub fn remove_window(&mut self, surface: &WlSurface) {

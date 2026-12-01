@@ -96,34 +96,18 @@ impl Quilti {
         if stream.set_nonblocking(true).is_err() {
             return;
         }
-        let mut buf: Vec<u8> = Vec::new();
+        let mut conn = Connection::default();
+        // Edge-triggered for both directions: each wake-up drains reads and
+        // writes until the socket would block, so nothing ever waits on a client.
         let res = self.loop_handle.insert_source(
-            Generic::new(stream, Interest::READ, Mode::Level),
+            Generic::new(stream, Interest::BOTH, Mode::Edge),
             move |_, stream, state| {
                 // SAFETY: we never drop or replace the stream through this reference.
                 let stream = unsafe { stream.get_mut() };
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match stream.read(&mut chunk) {
-                        Ok(0) => return Ok(PostAction::Remove),
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(_) => return Ok(PostAction::Remove),
-                    }
-                    if buf.len() > 1 << 20 {
-                        // Refuse absurd requests instead of growing forever.
-                        return Ok(PostAction::Remove);
-                    }
-                }
-                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=nl).collect();
-                    let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
-                    let reply = state.handle_ipc_line(&line);
-                    if write_reply(stream, &reply).is_err() {
-                        return Ok(PostAction::Remove);
-                    }
-                }
-                Ok(PostAction::Continue)
+                Ok(match conn.service(stream, |line| state.handle_ipc_line(line)) {
+                    true => PostAction::Continue,
+                    false => PostAction::Remove,
+                })
             },
         );
         if let Err(e) = res {
@@ -177,16 +161,75 @@ impl Quilti {
     }
 }
 
-fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
-    line.push(b'\n');
-    // Replies are small; write them blocking with a timeout so a stuck reader
-    // can't freeze the compositor.
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let res = stream.write_all(&line);
-    stream.set_nonblocking(true)?;
-    res
+/// Most unanswered request bytes we keep for one connection before dropping it.
+const MAX_BUFFER: usize = 4 << 20;
+/// Stop answering a connection while this much of its output is unread.
+const HIGH_WATER: usize = 256 << 10;
+
+/// Buffered state of one IPC connection.
+#[derive(Default)]
+struct Connection {
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+}
+
+impl Connection {
+    /// Reads what is available, answers complete lines, writes what the socket
+    /// accepts. Returns false when the connection should be dropped.
+    fn service(&mut self, stream: &mut UnixStream, mut handle: impl FnMut(&str) -> Reply) -> bool {
+        let mut chunk = [0u8; 4096];
+        let mut eof = false;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => self.incoming.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+            if self.incoming.len() > MAX_BUFFER {
+                return false;
+            }
+        }
+        loop {
+            // Back-pressure: answer more requests only while the client keeps
+            // reading what we already sent.
+            while self.outgoing.len() < HIGH_WATER
+                && let Some(nl) = self.incoming.iter().position(|&b| b == b'\n')
+            {
+                let line: Vec<u8> = self.incoming.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
+                match serde_json::to_vec(&handle(&line)) {
+                    Ok(mut bytes) => {
+                        bytes.push(b'\n');
+                        self.outgoing.extend_from_slice(&bytes);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            let before = self.outgoing.len();
+            while !self.outgoing.is_empty() {
+                match stream.write(&self.outgoing) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        self.outgoing.drain(..n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            let progressed = self.outgoing.len() < before;
+            let more_lines = self.incoming.contains(&b'\n');
+            if !(progressed && more_lines && self.outgoing.len() < HIGH_WATER) {
+                break;
+            }
+        }
+        !(eof && self.outgoing.is_empty())
+    }
 }
 
 /// `quilti msg '<json>'`: sends one request and prints the reply.

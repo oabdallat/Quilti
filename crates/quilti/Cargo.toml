@@ -18,6 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 png.workspace = true
 calloop.workspace = true
+libc.workspace = true
 
 [dependencies.smithay]
 workspace = true

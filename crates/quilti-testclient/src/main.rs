@@ -37,6 +37,8 @@ struct Args {
     max: Option<(u32, u32)>,
     no_buffer: bool,
     exit_after: Option<Duration>,
+    hide_after: Option<Duration>,
+    show_after: Option<Duration>,
 }
 
 fn parse_args() -> Args {
@@ -48,6 +50,8 @@ fn parse_args() -> Args {
         max: None,
         no_buffer: false,
         exit_after: None,
+        hide_after: None,
+        show_after: None,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -70,6 +74,12 @@ fn parse_args() -> Args {
             "--no-buffer" => a.no_buffer = true,
             "--exit-after-ms" => {
                 a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+            }
+            "--hide-after-ms" => {
+                a.hide_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+            }
+            "--show-after-ms" => {
+                a.show_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
             }
             other => {
                 eprintln!("quilti-testclient: unknown argument {other}");
@@ -115,6 +125,8 @@ fn main() {
         size: (400, 300),
         args: args.clone(),
         exit: false,
+        hidden: false,
+        shown_again: false,
     };
 
     let start = std::time::Instant::now();
@@ -124,6 +136,22 @@ fn main() {
             .expect("dispatch");
         if args.exit_after.is_some_and(|d| start.elapsed() >= d) {
             break;
+        }
+        if args.hide_after.is_some_and(|d| start.elapsed() >= d) && !app.hidden && !app.shown_again {
+            // Unmap: attach a null buffer. Remapping must start with a bufferless commit.
+            app.window.wl_surface().attach(None, 0, 0);
+            app.window.commit();
+            app.hidden = true;
+            println!("{}", serde_json::json!({"hidden": true}));
+        }
+        if app.hidden && args.show_after.is_some_and(|d| start.elapsed() >= d) {
+            app.hidden = false;
+            app.shown_again = true;
+            // Unmapping reset the toplevel's state, so describe it again.
+            app.window.set_title(args.title.clone());
+            app.window.set_app_id(args.app_id.clone());
+            app.window.commit();
+            println!("{}", serde_json::json!({"shown": true}));
         }
     }
 }
@@ -137,11 +165,13 @@ struct App {
     size: (u32, u32),
     args: Args,
     exit: bool,
+    hidden: bool,
+    shown_again: bool,
 }
 
 impl App {
     fn draw(&mut self) {
-        if self.args.no_buffer {
+        if self.args.no_buffer || self.hidden {
             return;
         }
         let (w, h) = self.size;

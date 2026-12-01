@@ -100,3 +100,51 @@ impl Drop for Guard {
 fn scopeguard(c: std::process::Child) -> Guard {
     Guard(c)
 }
+
+#[test]
+fn hidden_window_can_come_back() {
+    // Apps that hide to the tray unmap with a null buffer and later remap.
+    let mut s = Session::start();
+    s.client(&[
+        "--app-id",
+        "tray",
+        "--hide-after-ms",
+        "400",
+        "--show-after-ms",
+        "1000",
+    ]);
+    s.wait_for(T, |w| w.len() == 1);
+    s.wait_for(T, |w| w.is_empty());
+    let w = s.wait_for(T, |w| w.len() == 1);
+    assert_eq!(w[0]["app_id"], "tray");
+    assert_eq!((w[0]["w"].as_i64(), w[0]["h"].as_i64()), (Some(1280), Some(720)));
+}
+
+#[test]
+fn stuck_ipc_readers_do_not_freeze_compositor() {
+    use std::io::Write;
+    let mut s = Session::start();
+    let long_title = "x".repeat(4000);
+    for _ in 0..3 {
+        s.client(&["--title", &long_title]);
+    }
+    s.wait_for(T, |w| w.len() == 3);
+    // Five connections that ask for big replies and never read them.
+    let mut stuck = Vec::new();
+    for _ in 0..5 {
+        let mut c = std::os::unix::net::UnixStream::connect(s.ipc_path()).unwrap();
+        c.set_nonblocking(true).unwrap();
+        let req = "{\"cmd\":\"get_windows\"}\n".repeat(400);
+        let _ = c.write_all(req.as_bytes());
+        stuck.push(c);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let start = std::time::Instant::now();
+    assert_eq!(s.windows().len(), 3);
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "ipc took {:?}",
+        start.elapsed()
+    );
+    assert!(s.is_alive());
+}

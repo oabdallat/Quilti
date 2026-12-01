@@ -52,6 +52,12 @@ impl Quilti {
     /// once they have a buffer.
     pub fn xdg_commit(&mut self, surface: &WlSurface) {
         if let Some(window) = self.window_for_surface(surface) {
+            if self.is_mapped(&window) && !Self::has_buffer(&window) {
+                // Unmapped by the client. The fresh initial configure waits for its
+                // next bufferless commit, as xdg-shell requires.
+                self.unmap_by_client(&window);
+                return;
+            }
             let initial_sent = with_states(surface, |states| {
                 states
                     .data_map

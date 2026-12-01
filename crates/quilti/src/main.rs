@@ -4,6 +4,7 @@ mod cli;
 mod handlers;
 mod input;
 mod ipc;
+mod process;
 mod render;
 mod shell;
 mod state;
@@ -67,8 +68,8 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
 
 /// Spawns a shell command detached from us.
 pub fn spawn(cmd: &str) {
-    match std::process::Command::new("/bin/sh").arg("-c").arg(cmd).spawn() {
-        Ok(_) => tracing::info!(cmd, "spawned"),
+    match process::spawn(cmd) {
+        Ok(pid) => tracing::info!(cmd, pid, "spawned"),
         Err(err) => tracing::warn!(cmd, ?err, "spawn failed"),
     }
 }
