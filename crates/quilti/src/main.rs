@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod handlers;
+mod ipc;
 mod render;
 mod shell;
 mod state;
@@ -23,7 +24,10 @@ fn main() -> anyhow::Result<()> {
             println!("{}", cli::USAGE);
             Ok(())
         }
-        Command::Msg(_) => anyhow::bail!("msg is not implemented yet"),
+        Command::Msg(req) => {
+            println!("{}", ipc::send(&req)?);
+            Ok(())
+        }
         Command::Run {
             backend,
             command,
@@ -43,6 +47,7 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
     }
 
     tracing::info!(socket = ?state.socket_name, "listening");
+    let ipc_path = ipc::init(&mut state)?;
     // SAFETY: single-threaded at this point; children inherit our socket name.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
     if let Some(cmd) = command {
@@ -51,7 +56,9 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
 
     let signal = event_loop.get_signal();
     ctrlc_stop(&event_loop, signal)?;
-    event_loop.run(None, &mut state, |_| {})?;
+    let result = event_loop.run(None, &mut state, |_| {});
+    let _ = std::fs::remove_file(&ipc_path);
+    result?;
     tracing::info!("bye");
     Ok(())
 }
