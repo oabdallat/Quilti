@@ -128,6 +128,7 @@ impl Quilti {
 
     /// An X11 window left: from the layout, or from the overlays.
     fn x11_gone(&mut self, surface: &X11Surface) {
+        self.queue_redraw();
         self.xwayland.overlays.retain(|w| {
             let keep = w.x11_surface() != Some(surface);
             if !keep {
@@ -168,6 +169,16 @@ fn ensure_x11_socket_dir() {
 impl XWaylandShellHandler for Quilti {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland.shell
+    }
+
+    /// The X11 window now has a surface: it can take keyboard focus.
+    fn surface_associated(
+        &mut self,
+        _xwm: XwmId,
+        _wl_surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        _surface: X11Surface,
+    ) {
+        self.apply_layout();
     }
 }
 
@@ -218,6 +229,7 @@ impl XwmHandler for Quilti {
         let window = Window::new_x11_window(surface);
         self.space.map_element(window.clone(), loc, true);
         self.xwayland.overlays.push(window);
+        self.queue_redraw();
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
@@ -274,6 +286,7 @@ impl XwmHandler for Quilti {
             .find(|w| w.x11_surface() == Some(&surface))
         {
             self.space.map_element(w.clone(), geometry.loc, true);
+            self.queue_redraw();
         }
     }
 
@@ -297,28 +310,32 @@ impl XwmHandler for Quilti {
         // Tiled windows resize by dragging the gap; floating via Super+right-drag.
     }
 
-    fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, button: u32) {
-        // Like xdg_toplevel.move: start our drag (tile drag or floating move).
+    fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32) {
+        // Like xdg_toplevel.move: only while a button pressed on this window is
+        // still held (the click grab), and never while locked.
+        if self.is_locked() {
+            return;
+        }
         let Some(id) = self.x11_window(&surface).and_then(|w| Self::window_id(&w)) else {
             return;
         };
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        if pointer.is_grabbed() {
+        let Some(start) = pointer.grab_start_data() else {
+            return;
+        };
+        let pressed_here = match (&start.focus, surface.wl_surface()) {
+            (Some((focus, _)), Some(own)) => *focus == own,
+            _ => false,
+        };
+        if !pressed_here {
             return;
         }
-        // X11 buttons are 1-based (1 left, 2 middle, 3 right); evdev codes start at 0x110.
-        let code = match button {
-            2 => 0x112,
-            3 => 0x111,
-            _ => 0x110,
-        };
         let kind = self.move_grab_kind(id);
-        let start = pointer.current_location();
         pointer.set_grab(
             self,
-            crate::grabs::QuiltiGrab::new(kind, code, start),
+            crate::grabs::QuiltiGrab::new(kind, start.button, start.location),
             smithay::utils::SERIAL_COUNTER.next_serial(),
             smithay::input::pointer::Focus::Clear,
         );
@@ -371,8 +388,29 @@ impl XwmHandler for Quilti {
     }
 
     fn disconnected(&mut self, _xwm: XwmId) {
-        tracing::warn!("X11 window manager disconnected");
-        self.xwayland.wm = None;
+        // XWayland died. Keep the X11Wm value (pending clipboard transfers may
+        // still call `xwm_state`), and drop every X11 window it managed.
+        tracing::warn!("XWayland disconnected; its windows are gone");
+        self.xwayland.display = None;
+        for w in std::mem::take(&mut self.xwayland.overlays) {
+            self.space.unmap_elem(&w);
+        }
+        let x11: Vec<Window> = self
+            .shell
+            .windows
+            .iter()
+            .filter(|w| w.x11_surface().is_some())
+            .cloned()
+            .collect();
+        for window in x11 {
+            self.shell.windows.retain(|w| w != &window);
+            self.space.unmap_elem(&window);
+            if let Some(id) = Self::window_id(&window) {
+                self.shell.screens.remove_window(id);
+                self.shell.ssd.remove(&id);
+            }
+        }
+        self.apply_layout();
     }
 }
 

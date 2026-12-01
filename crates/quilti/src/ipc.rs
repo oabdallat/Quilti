@@ -94,8 +94,10 @@ pub struct TreeInfo {
     /// Where a dragged tile would land, while dragging.
     pub drop_preview: Option<RectInfo>,
     pub placements: Vec<PlacementInfo>,
-    /// `window:<id>`, `layer:<namespace>` or null.
+    /// `window:<id>`, `layer:<namespace>`, `lock` or null.
     pub keyboard_focus: Option<String>,
+    /// Same format, for the surface under the pointer that has its focus.
+    pub pointer_focus: Option<String>,
     /// A screen locker holds the session.
     pub locked: bool,
     /// The focused output.
@@ -315,27 +317,40 @@ impl Quilti {
     pub fn tree_info(&self) -> TreeInfo {
         use quilti_layout::Layer;
         let ws = self.ws_ref();
+        let describe = |s: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface| {
+            if self.is_lock_surface(&s) {
+                return Some("lock".to_string());
+            }
+            self.layer_namespace(&s)
+                .map(|n| format!("layer:{n}"))
+                .or_else(|| {
+                    self.shell
+                        .windows
+                        .iter()
+                        .find(|w| crate::shell::window_surface(w).as_ref() == Some(&s))
+                        .and_then(Quilti::window_id)
+                        .map(|id| format!("window:{}", id.0))
+                })
+        };
         let keyboard_focus = self
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
             .and_then(|f| f.surface())
+            .and_then(describe);
+        let pointer_focus = self
+            .seat
+            .get_pointer()
+            .and_then(|p| p.current_focus())
             .and_then(|s| {
-                if self.is_lock_surface(&s) {
-                    return Some("lock".to_string());
+                let mut root = s;
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                    root = parent;
                 }
-                self.layer_namespace(&s)
-                    .map(|n| format!("layer:{n}"))
-                    .or_else(|| {
-                        self.shell
-                            .windows
-                            .iter()
-                            .find(|w| crate::shell::window_surface(w).as_ref() == Some(&s))
-                            .and_then(Quilti::window_id)
-                            .map(|id| format!("window:{}", id.0))
-                    })
+                describe(root)
             });
         TreeInfo {
+            pointer_focus,
             xdisplay: self.xwayland.display.map(|n| format!(":{n}")),
             frames: self.frames,
             output: self.shell.screens.active_output().map(String::from),

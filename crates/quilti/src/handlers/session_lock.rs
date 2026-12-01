@@ -55,16 +55,21 @@ impl SessionLockHandler for Quilti {
                 smithay::backend::input::InputTime::now(),
             );
         }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.unset_grab(self);
+        }
         self.mode = crate::input::KeyMode::Normal;
         self.drop_preview = None;
         confirmation.lock();
         self.apply_layout();
+        self.refocus_pointer_soon();
     }
 
     fn unlock(&mut self) {
         tracing::info!("session unlocked");
         self.lock = LockState::Unlocked;
         self.apply_layout();
+        self.refocus_pointer_soon();
     }
 
     fn new_surface(&mut self, surface: LockSurface, wl_output: WlOutput) {
@@ -83,10 +88,39 @@ impl SessionLockHandler for Quilti {
         surfaces.retain(|(o, s)| o != &output && s.alive());
         surfaces.push((output, surface));
         self.apply_layout();
+        self.refocus_pointer_soon();
     }
 }
 
 impl Quilti {
+    /// Gives the pointer to whatever is under it now (the pointer may not
+    /// move, e.g. an idle lock). Deferred so it never runs inside a grab.
+    pub fn refocus_pointer_soon(&mut self) {
+        self.loop_handle.insert_idle(|state| {
+            let Some(pointer) = state.seat.get_pointer() else {
+                return;
+            };
+            if pointer.is_grabbed() {
+                return;
+            }
+            let location = pointer.current_location();
+            let under = state.surface_under(location);
+            if pointer.current_focus() == under.as_ref().map(|(s, _)| s.clone()) {
+                return;
+            }
+            pointer.motion(
+                state,
+                under,
+                &smithay::input::pointer::MotionEvent {
+                    location,
+                    serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                    time: smithay::backend::input::InputTime::now(),
+                },
+            );
+            pointer.frame(state);
+        });
+    }
+
     pub fn is_locked(&self) -> bool {
         matches!(self.lock, LockState::Locked { .. })
     }

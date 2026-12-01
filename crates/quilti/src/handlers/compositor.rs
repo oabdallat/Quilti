@@ -31,6 +31,11 @@ impl CompositorHandler for Quilti {
         }
     }
 
+    /// A surface going away (a closed menu, a dead locker) changes the screen.
+    fn destroyed(&mut self, _surface: &WlSurface) {
+        self.queue_redraw();
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.queue_redraw();
@@ -46,6 +51,10 @@ impl CompositorHandler for Quilti {
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
+        }
+        // The locker drew: it takes the pointer even if the mouse never moves.
+        if self.is_lock_surface(&root) {
+            self.refocus_pointer_soon();
         }
         if self.layer_commit(&root) {
             return;

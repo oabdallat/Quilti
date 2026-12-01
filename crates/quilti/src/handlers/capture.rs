@@ -45,7 +45,7 @@ impl ImageCopyCaptureHandler for Quilti {
     }
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
-        let output = source_output(source)?;
+        let output = source_output(source).filter(|o| self.space.outputs().any(|s| s == o))?;
         let size = output.current_mode()?.size;
         Some(BufferConstraints {
             size: (size.w, size.h).into(),
@@ -62,13 +62,46 @@ impl ImageCopyCaptureHandler for Quilti {
 
     fn session_destroyed(&mut self, session: SessionRef) {
         self.capture.sessions.retain(|s| *s != session);
+        self.capture.served.retain(|s| *s != session);
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
-        let Some(output) = source_output(&session.source()) else {
+        // An unplugged output stays reachable for a few seconds (its global
+        // is withdrawn lazily); it has nothing to show.
+        let output = source_output(&session.source()).filter(|o| self.space.outputs().any(|s| s == o));
+        let Some(output) = output else {
             frame.fail(CaptureFailureReason::Stopped);
             return;
         };
+        // A session's first frame is immediate (screenshots); later ones wait
+        // for the output to change, so screen sharing runs at most at the
+        // render rate instead of in a busy loop.
+        if self.capture.served.contains(session) {
+            self.capture.pending.push((output, frame));
+            return;
+        }
+        self.capture.served.push(session.clone());
+        self.complete_frame(&output, frame);
+    }
+}
+
+impl Quilti {
+    /// The output was just rendered: deliver the frames waiting for it.
+    pub fn capture_rendered(&mut self, output: &Output) {
+        if self.capture.pending.is_empty() {
+            return;
+        }
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.capture.pending)
+            .into_iter()
+            .partition(|(o, _)| o == output);
+        self.capture.pending = later;
+        for (output, frame) in now {
+            self.complete_frame(&output, frame);
+        }
+    }
+
+    fn complete_frame(&mut self, output: &Output, frame: Frame) {
+        let output = output.clone();
         let (w, h, rgba) = match self.capture_output(&output) {
             Ok(img) => img,
             Err(err) => {
@@ -114,6 +147,10 @@ pub struct Capture {
     pub output_sources: OutputCaptureSourceState,
     pub copy: ImageCopyCaptureState,
     pub sessions: Vec<Session>,
+    /// Sessions that got their first frame.
+    pub served: Vec<SessionRef>,
+    /// Frames waiting for their output to render again.
+    pub pending: Vec<(Output, Frame)>,
     _sources: smithay::wayland::image_capture_source::ImageCaptureSourceState,
 }
 
@@ -123,6 +160,8 @@ impl Capture {
             output_sources: OutputCaptureSourceState::new::<Quilti>(dh),
             copy: ImageCopyCaptureState::new::<Quilti>(dh),
             sessions: Vec::new(),
+            served: Vec::new(),
+            pending: Vec::new(),
             _sources: smithay::wayland::image_capture_source::ImageCaptureSourceState::new(),
         }
     }

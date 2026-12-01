@@ -33,6 +33,8 @@ impl WlrLayerShellHandler for Quilti {
         let output = wl_output
             .as_ref()
             .and_then(Output::from_resource)
+            // A just-unplugged output's global lingers for a few seconds.
+            .filter(|o| self.space.outputs().any(|s| s == o))
             .or_else(|| self.active_output());
         let Some(output) = output else {
             // Nowhere to show it (no monitor yet): the protocol says close it.

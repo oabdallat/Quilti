@@ -123,3 +123,73 @@ fn display_exported_to_children() {
     });
     assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), display);
 }
+
+#[test]
+fn x11_client_move_starts_a_drag() {
+    if !have_xwayland() {
+        return;
+    }
+    let mut s = Session::start_x11();
+    s.client(&["--app-id", "a"]);
+    s.wait_settled(1);
+    let x = s.x11_client(&["--app-id", "xapp", "--move-on-press"]);
+    until("x11 window tiled", || {
+        by_app(&s, "xapp").is_some_and(|w| w["x"] == 644)
+    });
+    s.input(serde_json::json!([
+        {"pointer_move": {"x": 900, "y": 300}},
+        {"button": {"button": 0x110, "pressed": true}},
+    ]));
+    until("client asked to move", || {
+        s.client_output(x).iter().any(|v| v["move_requested"] == true)
+    });
+    s.input(serde_json::json!([{"pointer_move": {"x": 300, "y": 300}}]));
+    until("drag preview shown", || s.tree()["drop_preview"] != Value::Null);
+    s.input(serde_json::json!([{"button": {"button": 0x110, "pressed": false}}]));
+    until("drag finished", || s.tree()["drop_preview"] == Value::Null);
+}
+
+#[test]
+fn x11_menu_keeps_input_after_relayout() {
+    if !have_xwayland() {
+        return;
+    }
+    let mut s = Session::start_x11();
+    s.client(&["--app-id", "a"]);
+    s.wait_settled(1);
+    let x = s.x11_client(&["--app-id", "xapp", "--or-menu"]);
+    until("x11 window tiled", || by_app(&s, "xapp").is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    s.client(&["--app-id", "c"]); // re-layout
+    until("c tiled", || by_app(&s, "c").is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    s.click((150, 150));
+    until("menu got the click", || {
+        s.client_output(x).iter().any(|v| v["or_click"] == true)
+    });
+}
+
+#[test]
+fn xwayland_crash_removes_its_windows() {
+    if !have_xwayland() {
+        return;
+    }
+    let mut s = Session::start_x11();
+    s.client(&["--app-id", "a"]);
+    s.wait_settled(1);
+    let display = s.xdisplay().unwrap();
+    s.x11_client(&["--app-id", "xapp"]);
+    until("x11 window tiled", || {
+        by_app(&s, "xapp").is_some_and(|w| w["x"] == 644)
+    });
+    let killed = std::process::Command::new("pkill")
+        .args(["-KILL", "-f", &format!("Xwayland {display} ")])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "found the Xwayland process");
+    until("ghost tile gone", || s.tree()["layout"] == "1");
+    assert!(s.is_alive());
+    until("a whole again", || {
+        by_app(&s, "a").is_some_and(|w| rect(&w) == (0, 0, 1280, 720))
+    });
+}

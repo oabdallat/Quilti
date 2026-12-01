@@ -118,6 +118,7 @@ impl Quilti {
         self.backend = Some(Backend::Headless(h));
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in outputs {
+            self.capture_rendered(&output);
             render::send_frames(self, &output);
         }
         self.flush();

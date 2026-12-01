@@ -349,6 +349,7 @@ impl Quilti {
             return;
         };
         let mut retry = None;
+        let mut empty = false;
         let generation = self.redraw_gen;
         if let Some(s) = u.surfaces.get_mut(&crtc) {
             s.scheduled = false;
@@ -394,6 +395,7 @@ impl Quilti {
                 Ok(_) => {
                     surface.rendered_gen = generation;
                     retry = retry_delay(FrameOutcome::Empty);
+                    empty = true;
                 }
                 Err(err) => {
                     tracing::warn!(?err, "render failed");
@@ -401,7 +403,29 @@ impl Quilti {
                 }
             }
             self.frames += 1;
-            render::send_frames(self, &output);
+            if empty {
+                // Nothing reached the screen, so no VBlank paces the clients:
+                // answer their frame callbacks one refresh later, not at once,
+                // or a client drawing invisibly (behind the lock, under a
+                // fullscreen window) would spin.
+                let refresh_mhz = output
+                    .current_mode()
+                    .map(|m| m.refresh)
+                    .unwrap_or(60_000)
+                    .max(1000);
+                let delay = Duration::from_micros(1_000_000_000 / refresh_mhz as u64);
+                let later = output.clone();
+                let _ = self
+                    .loop_handle
+                    .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                        render::send_frames(state, &later);
+                        state.flush();
+                        TimeoutAction::Drop
+                    });
+            } else {
+                self.capture_rendered(&output);
+                render::send_frames(self, &output);
+            }
         }
         self.backend = Some(Backend::Udev(u));
         if let Some(delay) = retry {

@@ -94,6 +94,7 @@ impl Quilti {
         self.frames += 1;
         let output = w.output.clone();
         self.backend = Some(Backend::Winit(w));
+        self.capture_rendered(&output);
         render::send_frames(self, &output);
         self.flush();
     }

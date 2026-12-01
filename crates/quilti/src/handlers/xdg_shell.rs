@@ -45,6 +45,12 @@ impl XdgShellHandler for Quilti {
         let Some(seat) = Seat::<Quilti>::from_resource(&seat) else {
             return;
         };
+        // A menu grab takes the keyboard: never while locked, and only in
+        // answer to real input (a held button, or a key while focused).
+        if self.is_locked() || !self.popup_grab_allowed(&seat, &surface, serial) {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
@@ -202,6 +208,33 @@ impl Quilti {
         {
             tracing::warn!(?err, "initial popup configure failed");
         }
+    }
+
+    /// The serial must come from input the popup's client received: a press
+    /// that is still held (click grab), or keyboard focus it has had since.
+    fn popup_grab_allowed(
+        &self,
+        seat: &smithay::input::Seat<Quilti>,
+        popup: &PopupSurface,
+        serial: Serial,
+    ) -> bool {
+        use smithay::reexports::wayland_server::Resource;
+        let client = popup.wl_surface().client();
+        let same_client = |s: &WlSurface| s.client() == client;
+        let pointer_ok = seat.get_pointer().is_some_and(|p| {
+            p.has_grab(serial)
+                && p.grab_start_data()
+                    .and_then(|d| d.focus)
+                    .is_some_and(|(s, _)| same_client(&s))
+        });
+        let keyboard_ok = seat.get_keyboard().is_some_and(|k| {
+            k.current_focus()
+                .and_then(|f| f.surface())
+                .is_some_and(|s| same_client(&s))
+                && k.last_enter()
+                    .is_some_and(|enter| serial.is_no_older_than(&enter))
+        });
+        pointer_ok || keyboard_ok
     }
 
     fn unconstrain_popup(&self, popup: &PopupSurface) {

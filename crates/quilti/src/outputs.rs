@@ -74,6 +74,8 @@ impl Quilti {
                 map.unmap_layer(&layer);
             }
         }
+        // Frames waiting for this output fail (dropping a Frame tells the client).
+        self.capture.pending.retain(|(o, _)| o != output);
         // Dropping a capture session stops it (the client is told).
         self.capture
             .sessions

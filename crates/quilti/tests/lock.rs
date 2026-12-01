@@ -102,3 +102,55 @@ fn new_locker_after_crash() {
     s.client(&["--lock", "--color", "00ff00"]);
     until("new locker drawn", || center(&s) == GREEN);
 }
+
+#[test]
+fn popup_grab_cannot_steal_the_lock() {
+    // A background app grabbing a menu (with no real click) must not get the
+    // password the user types into the locker.
+    let mut s = Session::start();
+    let app = s.client(&["--app-id", "a", "--popup-grab-after-ms", "1500"]);
+    s.wait_settled(1);
+    let pid = s.client(&["--lock"]);
+    until("locked", || s.tree()["locked"] == true);
+    until("lock has the keyboard", || s.tree()["keyboard_focus"] == "lock");
+    let _ = pid;
+    let a = s.windows()[0]["pid"].as_u64();
+    let _ = a;
+    until("the app grabbed a menu", || {
+        s.client_output(app).iter().any(|v| v["popup_grab"] == true)
+            && s.client_output(app).iter().any(|v| v["popup"] == "configured")
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s.tree()["keyboard_focus"], "lock");
+}
+
+#[test]
+fn lock_takes_the_pointer_without_motion() {
+    let mut s = Session::start();
+    s.client(&["--app-id", "a"]);
+    s.wait_settled(1);
+    s.input(serde_json::json!([{"pointer_move": {"x": 640, "y": 360}}]));
+    until("pointer on the window", || {
+        s.tree()["pointer_focus"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("window:"))
+    });
+    s.client(&["--lock"]);
+    until("lock drawn", || center(&s) == BLUE);
+    until("pointer on the lock surface", || {
+        s.tree()["pointer_focus"] == "lock"
+    });
+}
+
+#[test]
+fn dead_locker_is_redrawn() {
+    let mut s = Session::start();
+    let locker = locked_session(&mut s, &[]);
+    until("lock surface drawn", || center(&s) == BLUE);
+    std::thread::sleep(Duration::from_millis(200));
+    let before = s.tree()["frames"].as_u64().unwrap();
+    s.kill_client(locker);
+    until("screen redrawn after the locker died", || {
+        s.tree()["frames"].as_u64().unwrap() > before
+    });
+}

@@ -341,6 +341,10 @@ impl Quilti {
                 self.space.raise_element(&window, false);
             }
         }
+        // X11 menus and tooltips stay above everything, for input too.
+        for w in self.xwayland.overlays.clone() {
+            self.space.raise_element(&w, false);
+        }
         // The focused output's windows go on top (where outputs overlap).
         if let Some(id) = self.ws_ref().focused()
             && let Some(window) = self.window_by_id(id)
