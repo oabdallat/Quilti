@@ -192,8 +192,7 @@ fn xwayland_crash_removes_its_windows() {
                 .split(|b| *b == 0)
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
-            let is_ours =
-                args.first().is_some_and(|a| a.ends_with("Xwayland")) && args.iter().any(|a| *a == display);
+            let is_ours = args.first().is_some_and(|a| a.ends_with("Xwayland")) && args.contains(&display);
             is_ours.then(|| e.file_name().to_string_lossy().into_owned())
         })
         .expect("found the Xwayland process");
