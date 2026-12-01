@@ -73,6 +73,8 @@ pub struct TreeInfo {
     /// Where a dragged tile would land, while dragging.
     pub drop_preview: Option<RectInfo>,
     pub placements: Vec<PlacementInfo>,
+    /// `window:<id>`, `layer:<namespace>` or null.
+    pub keyboard_focus: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,7 +263,24 @@ impl Quilti {
     pub fn tree_info(&self) -> TreeInfo {
         use quilti_layout::Layer;
         let ws = self.ws_ref();
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|s| {
+                self.layer_namespace(&s)
+                    .map(|n| format!("layer:{n}"))
+                    .or_else(|| {
+                        self.shell
+                            .windows
+                            .iter()
+                            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == s))
+                            .and_then(Quilti::window_id)
+                            .map(|id| format!("window:{}", id.0))
+                    })
+            });
         TreeInfo {
+            keyboard_focus,
             workspace: self.shell.desktop.active() + 1,
             tiling: ws.tiling(),
             focused: ws.focused().map(|id| id.0),

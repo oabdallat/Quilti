@@ -3,6 +3,8 @@
 //! Draws a solid colour at whatever size the compositor configures and prints one
 //! JSON line per configure to stdout.
 
+mod layer;
+
 use std::{num::NonZeroU32, time::Duration};
 
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
@@ -105,6 +107,11 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--layer") {
+        let conn = Connection::connect_to_env().expect("connect to compositor");
+        let (globals, queue) = registry_queue_init(&conn).expect("registry");
+        return layer::run(conn, globals, queue);
+    }
     let args = parse_args();
     let conn = Connection::connect_to_env().expect("connect to compositor");
     let (globals, queue) = registry_queue_init(&conn).expect("registry");

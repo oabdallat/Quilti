@@ -61,6 +61,8 @@ where
     let scale = output.current_scale().fractional_scale();
     let rel = |x: i32, y: i32, w: i32, h: i32| (x - out_geo.loc.x, y - out_geo.loc.y, w, h);
     decor.begin();
+    let upper = state.upper_layers();
+    layer_elements(output, renderer, upper, scale, &mut out);
 
     if let Some(r) = state.drop_preview {
         let a = state.accent;
@@ -163,8 +165,43 @@ where
             out.extend(surfaces);
         }
     }
+    {
+        use smithay::wayland::shell::wlr_layer::Layer as L;
+        layer_elements(output, renderer, &[L::Bottom, L::Background], scale, &mut out);
+    }
     decor.end();
     out
+}
+
+/// Appends the surfaces of `layers` (in that order, topmost surface first).
+fn layer_elements<R>(
+    output: &Output,
+    renderer: &mut R,
+    layers: &[smithay::wayland::shell::wlr_layer::Layer],
+    scale: f64,
+    out: &mut Vec<QuiltiElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Texture + Send + 'static,
+{
+    let map = smithay::desktop::layer_map_for_output(output);
+    for layer in layers {
+        for surface in map.layers_on(*layer).rev() {
+            let Some(geo) = map.layer_geometry(surface) else {
+                continue;
+            };
+            let loc = geo.loc.to_physical_precise_round(scale);
+            let elements: Vec<QuiltiElement<R>> =
+                smithay::backend::renderer::element::AsRenderElements::render_elements(
+                    surface,
+                    renderer,
+                    loc,
+                    scale.into(),
+                    1.0,
+                );
+            out.extend(elements);
+        }
+    }
 }
 
 /// Tells clients on `output` that now is a good time to draw their next frame.
@@ -172,6 +209,9 @@ pub fn send_frames(state: &Quilti, output: &Output) {
     let now = state.start_time.elapsed();
     for window in state.space.elements() {
         window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        layer.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
     }
 }
 

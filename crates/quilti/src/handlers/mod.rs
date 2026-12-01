@@ -5,6 +5,7 @@
 mod compositor;
 mod decoration;
 mod dmabuf;
+mod layer_shell;
 pub mod protocols;
 mod xdg_shell;
 

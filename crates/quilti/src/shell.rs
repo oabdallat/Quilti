@@ -107,7 +107,8 @@ impl Quilti {
         let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
         self.shell.desktop.set_area(rect);
         self.shell.desktop.set_output(rect);
-        self.apply_layout();
+        // Bars' exclusive zones shrink the tiling area again (also applies the layout).
+        self.arrange_layers();
     }
 
     /// A new toplevel: give it an id; it joins the layout when it maps.
@@ -310,11 +311,12 @@ impl Quilti {
     }
 
     fn sync_keyboard_focus(&mut self) {
-        let target = self
-            .ws_ref()
-            .focused()
-            .and_then(|id| self.window_by_id(id))
-            .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()));
+        let target = self.layer_keyboard_target().or_else(|| {
+            self.ws_ref()
+                .focused()
+                .and_then(|id| self.window_by_id(id))
+                .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+        });
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };

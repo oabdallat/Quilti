@@ -42,6 +42,13 @@ impl CompositorHandler for Quilti {
                 window.on_commit();
             }
         }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if self.layer_commit(&root) {
+            return;
+        }
         self.xdg_commit(surface);
     }
 }

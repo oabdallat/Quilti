@@ -489,6 +489,9 @@ impl Quilti {
         use crate::grabs::GrabKind;
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
+        if self.layer_click((p.0 as f64, p.1 as f64).into()) {
+            return None;
+        }
         match self.decoration_at(p) {
             Some(DecorHit::Close(id)) => {
                 if let Some(t) = self.window_by_id(id).and_then(|w| w.toplevel().cloned()) {
@@ -523,6 +526,8 @@ impl Quilti {
             .element_under((p.0 as f64, p.1 as f64))
             .map(|(w, _)| w.clone());
         let id = window.as_ref().and_then(Quilti::window_id)?;
+        // Clicking a window takes the keyboard back from a clicked bar.
+        self.layer_focus = None;
         if let Some(w) = window {
             self.focus_window(&w);
         }

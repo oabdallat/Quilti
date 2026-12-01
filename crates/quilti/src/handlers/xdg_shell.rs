@@ -49,7 +49,7 @@ impl XdgShellHandler for Quilti {
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
-        if self.window_for_surface(&root).is_none() {
+        if self.window_for_surface(&root).is_none() && self.layer_namespace(&root).is_none() {
             return;
         }
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
@@ -208,21 +208,33 @@ impl Quilti {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(window) = self.window_for_surface(&root) else {
-            return;
-        };
         let Some(output) = self.primary_output() else {
             return;
         };
-        let (Some(output_geo), Some(window_geo)) = (
-            self.space.output_geometry(&output),
-            self.space.element_geometry(&window),
-        ) else {
+        let Some(output_geo) = self.space.output_geometry(&output) else {
             return;
+        };
+        // Where the popup's root (a window or a layer surface such as a bar) sits.
+        let root_loc = match self.window_for_surface(&root) {
+            Some(window) => match self.space.element_geometry(&window) {
+                Some(geo) => geo.loc,
+                None => return,
+            },
+            None => {
+                let map = smithay::desktop::layer_map_for_output(&output);
+                let Some(layer) = map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                else {
+                    return;
+                };
+                match map.layer_geometry(layer) {
+                    Some(geo) => output_geo.loc + geo.loc,
+                    None => return,
+                }
+            }
         };
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= window_geo.loc;
+        target.loc -= root_loc;
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });

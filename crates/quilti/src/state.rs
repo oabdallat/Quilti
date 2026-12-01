@@ -82,6 +82,9 @@ pub struct Quilti {
     pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
     /// Clipboard managers, activation, idle, scaling and other small protocols.
     pub protocols: crate::handlers::protocols::Protocols,
+    pub layer_shell_state: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
+    /// A layer surface the user clicked (keyboard `OnDemand`), e.g. a bar's search box.
+    pub layer_focus: Option<WlSurface>,
 }
 
 impl Quilti {
@@ -103,6 +106,7 @@ impl Quilti {
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
         let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
+        let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)
@@ -142,6 +146,8 @@ impl Quilti {
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             dmabuf_global: None,
             protocols,
+            layer_shell_state,
+            layer_focus: None,
         })
     }
 
@@ -194,12 +200,19 @@ impl Quilti {
     }
 
     /// Topmost surface under `pos`, with that surface's origin in global coordinates.
+    /// Order: overlay and top layers (top hidden under fullscreen), windows,
+    /// then bottom and background layers.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space.element_under(pos).and_then(|(window, location)| {
-            window
-                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                .map(|(s, p)| (s, (p + location).to_f64()))
-        })
+        use smithay::wayland::shell::wlr_layer::Layer;
+        self.layer_surface_under(pos, self.upper_layers())
+            .or_else(|| {
+                self.space.element_under(pos).and_then(|(window, location)| {
+                    window
+                        .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                        .map(|(s, p)| (s, (p + location).to_f64()))
+                })
+            })
+            .or_else(|| self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background]))
     }
 
     /// Flushes pending events to clients. Called after every render.
