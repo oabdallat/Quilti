@@ -52,7 +52,7 @@ use smithay_drm_extras::{
 
 use super::{
     Backend,
-    cursor::CursorImage,
+    cursor::{CursorChoice, CursorImage, CursorKind, cursor_choice},
     modes::{ModeInfo, choose_mode},
 };
 use crate::{
@@ -127,13 +127,11 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
 
     state.shm_state.update_formats(renderer.shm_formats());
     let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
-    let dmabuf_formats = renderer.dmabuf_formats();
-    state.enable_dmabuf(dmabuf_formats);
-
     let render_node = node
         .node_with_type(NodeType::Render)
         .and_then(Result::ok)
         .unwrap_or(node);
+    state.enable_dmabuf(renderer.dmabuf_formats(), Some(render_node.dev_id()));
     let manager = DrmOutputManager::new(
         drm,
         GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
@@ -377,16 +375,22 @@ impl Quilti {
                 FrameFlags::DEFAULT,
             ) {
                 Ok(result) if !result.is_empty => match surface.drm.queue_frame(()) {
-                    Ok(()) => surface.pending = true,
-                    Err(err) => tracing::warn!(?err, "queue frame failed"),
+                    Ok(()) => {
+                        surface.pending = true;
+                        retry = retry_delay(FrameOutcome::Queued);
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "queue frame failed");
+                        retry = retry_delay(FrameOutcome::QueueFailed);
+                    }
                 },
                 Ok(_) => {
-                    let refresh = output.current_mode().map(|m| m.refresh).unwrap_or(60_000).max(1);
-                    retry = Some(Duration::from_micros(1_000_000_000 / refresh as u64));
+                    let refresh_mhz = output.current_mode().map(|m| m.refresh).unwrap_or(60_000);
+                    retry = retry_delay(FrameOutcome::Empty { refresh_mhz });
                 }
                 Err(err) => {
                     tracing::warn!(?err, "render failed");
-                    retry = Some(Duration::from_millis(16));
+                    retry = retry_delay(FrameOutcome::RenderFailed);
                 }
             }
             render::send_frames(self, &output);
@@ -458,6 +462,31 @@ impl Quilti {
 
 /// The pointer, drawn on top of everything: the client's cursor surface, or
 /// our theme cursor when the client asked for a named one.
+/// How a render attempt for one output ended.
+#[derive(Debug, Clone, Copy)]
+enum FrameOutcome {
+    /// A page flip is queued; its VBlank schedules the next frame.
+    Queued,
+    QueueFailed,
+    /// Nothing changed; poll again after one refresh (`refresh_mhz` = mHz).
+    Empty {
+        refresh_mhz: i32,
+    },
+    RenderFailed,
+}
+
+/// When to try rendering again. Every outcome without a pending page flip must
+/// schedule a retry, or that output never updates again.
+fn retry_delay(outcome: FrameOutcome) -> Option<Duration> {
+    match outcome {
+        FrameOutcome::Queued => None,
+        FrameOutcome::QueueFailed | FrameOutcome::RenderFailed => Some(Duration::from_millis(16)),
+        FrameOutcome::Empty { refresh_mhz } => Some(Duration::from_micros(
+            1_000_000_000 / refresh_mhz.max(1000) as u64,
+        )),
+    }
+}
+
 fn cursor_elements(
     state: &Quilti,
     output: &Output,
@@ -477,9 +506,14 @@ fn cursor_elements(
         return;
     }
     let scale = output.current_scale().fractional_scale();
-    match &state.cursor_status {
-        CursorImageStatus::Hidden => {}
-        CursorImageStatus::Surface(surface) if surface.is_alive() => {
+    let kind = match &state.cursor_status {
+        CursorImageStatus::Hidden => CursorKind::Hidden,
+        CursorImageStatus::Named(_) => CursorKind::Named,
+        CursorImageStatus::Surface(s) => CursorKind::Surface { alive: s.is_alive() },
+    };
+    match (cursor_choice(kind), &state.cursor_status) {
+        (CursorChoice::Hidden, _) => {}
+        (CursorChoice::Surface, CursorImageStatus::Surface(surface)) => {
             let hotspot = with_states(surface, |s| {
                 s.data_map
                     .get::<CursorImageSurfaceData>()
@@ -507,5 +541,31 @@ fn cursor_elements(
                 out.push(QuiltiElement::Text(e));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_queue_frame_retries() {
+        assert_eq!(
+            retry_delay(FrameOutcome::QueueFailed),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            retry_delay(FrameOutcome::RenderFailed),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(retry_delay(FrameOutcome::Queued), None);
+        assert_eq!(
+            retry_delay(FrameOutcome::Empty { refresh_mhz: 60_000 }),
+            Some(Duration::from_micros(16_666))
+        );
+        assert_eq!(
+            retry_delay(FrameOutcome::Empty { refresh_mhz: 0 }),
+            Some(Duration::from_secs(1))
+        );
     }
 }

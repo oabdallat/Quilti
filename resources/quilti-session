@@ -5,6 +5,11 @@
 # KDE apps should feel at home: Qt uses the KDE platform theme (Breeze, KDE
 # file dialogs through xdg-desktop-portal-kde).
 
+# Started from a text console (TTY) while KDE may still be running: the
+# systemd/D-Bus user environment is shared with that session, so use a private
+# bus and leave the shared environment alone.
+ORIG_SESSION_TYPE="${XDG_SESSION_TYPE:-}"
+
 export XDG_CURRENT_DESKTOP=Quilti:KDE
 export XDG_SESSION_DESKTOP=quilti
 export XDG_SESSION_TYPE=wayland
@@ -16,6 +21,10 @@ export _JAVA_AWT_WM_NONREPARENTING=1
 QUILTI="$(dirname "$0")/quilti"
 [ -x "$QUILTI" ] || QUILTI=quilti
 
+if [ "$ORIG_SESSION_TYPE" = tty ]; then
+    export QUILTI_PRIVATE_BUS=1
+    exec dbus-run-session -- "$QUILTI" --session "$@"
+fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     exec dbus-run-session -- "$QUILTI" --session "$@"
 fi

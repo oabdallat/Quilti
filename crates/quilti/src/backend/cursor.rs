@@ -59,9 +59,49 @@ pub fn fallback_arrow(size: i32) -> CursorImage {
     }
 }
 
+/// What the pointer currently asks for, reduced to what decides the drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Hidden,
+    Named,
+    Surface { alive: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorChoice {
+    Hidden,
+    /// The client's own cursor surface.
+    Surface,
+    /// Our theme image (or the drawn arrow).
+    Theme,
+}
+
+/// A destroyed client cursor surface falls back to the theme cursor.
+pub fn cursor_choice(kind: CursorKind) -> CursorChoice {
+    match kind {
+        CursorKind::Hidden => CursorChoice::Hidden,
+        CursorKind::Surface { alive: true } => CursorChoice::Surface,
+        CursorKind::Surface { alive: false } | CursorKind::Named => CursorChoice::Theme,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroyed_cursor_surface_falls_back_to_theme() {
+        assert_eq!(
+            cursor_choice(CursorKind::Surface { alive: false }),
+            CursorChoice::Theme
+        );
+        assert_eq!(
+            cursor_choice(CursorKind::Surface { alive: true }),
+            CursorChoice::Surface
+        );
+        assert_eq!(cursor_choice(CursorKind::Named), CursorChoice::Theme);
+        assert_eq!(cursor_choice(CursorKind::Hidden), CursorChoice::Hidden);
+    }
 
     #[test]
     fn fallback_cursor_has_pixels() {

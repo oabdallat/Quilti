@@ -68,3 +68,62 @@ fn desktop_entry_is_a_plain_session() {
         "Exec must be an absolute path"
     );
 }
+
+/// Runs `quilti-session` with a fake `quilti` next to it and a fake
+/// `dbus-run-session` on PATH; returns what the fake quilti saw.
+fn run_session_script(session_type: &str) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::copy(
+        repo().join("resources/quilti-session"),
+        dir.join("quilti-session"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("quilti"),
+        "#!/bin/sh\necho \"args=$* private=${QUILTI_PRIVATE_BUS:-0} wrapped=${WRAPPED:-0}\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("dbus-run-session"),
+        "#!/bin/sh\n[ \"$1\" = -- ] && shift\nWRAPPED=1 exec \"$@\"\n",
+    )
+    .unwrap();
+    for f in ["quilti", "dbus-run-session", "quilti-session"] {
+        std::fs::set_permissions(dir.join(f), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    // A parallel test forking while we wrote the scripts can briefly hold them
+    // open for writing (ETXTBSY); retry.
+    let out = (0..50)
+        .find_map(|_| {
+            match Command::new(dir.join("quilti-session"))
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .env("XDG_SESSION_TYPE", session_type)
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+                .output()
+            {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    None
+                }
+                r => Some(r.unwrap()),
+            }
+        })
+        .expect("script stayed busy");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn tty_start_uses_a_private_bus() {
+    // From a text console the user's systemd/D-Bus environment is shared with the
+    // running KDE session: Quilti must not overwrite it.
+    let out = run_session_script("tty");
+    assert!(out.contains("private=1") && out.contains("wrapped=1"), "{out}");
+    assert!(out.contains("args=--session"), "{out}");
+}
+
+#[test]
+fn login_manager_start_uses_the_session_bus() {
+    let out = run_session_script("wayland");
+    assert!(out.contains("private=0") && out.contains("wrapped=0"), "{out}");
+}

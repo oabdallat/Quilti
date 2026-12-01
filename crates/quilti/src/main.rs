@@ -39,7 +39,14 @@ fn main() -> anyhow::Result<()> {
             command,
             socket,
             session,
-        } => run(backend, command, socket, session),
+        } => {
+            // Logged through tracing so a session's failure reaches the journal.
+            if let Err(err) = run(backend, command, socket, session) {
+                tracing::error!("{err:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -77,10 +84,9 @@ fn run(
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
     if session {
         // Let D-Bus/systemd-activated services (portals, notifications) find us.
-        spawn(
-            "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
-             XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORMTHEME",
-        );
+        spawn(activation_env_command(
+            std::env::var_os("QUILTI_PRIVATE_BUS").is_some(),
+        ));
     }
     for cmd in autostart {
         spawn(&cmd);
@@ -96,6 +102,19 @@ fn run(
     result?;
     tracing::info!("bye");
     Ok(())
+}
+
+/// Exports our variables to D-Bus activation. On a private bus (started from a
+/// TTY next to a running KDE session) the shared systemd user environment is
+/// left alone, so KDE's services never point at our socket.
+fn activation_env_command(private_bus: bool) -> &'static str {
+    if private_bus {
+        "dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+         XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORMTHEME"
+    } else {
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+         XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORMTHEME"
+    }
 }
 
 /// Spawns a shell command detached from us.
@@ -142,4 +161,16 @@ fn init_logging(session: bool) {
         tracing::error!("panic: {info}");
         default_hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_bus_never_touches_systemd_environment() {
+        assert!(!activation_env_command(true).contains("--systemd"));
+        assert!(activation_env_command(false).contains("--systemd"));
+        assert!(activation_env_command(true).contains("WAYLAND_DISPLAY"));
+    }
 }

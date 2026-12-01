@@ -148,3 +148,21 @@ fn stuck_ipc_readers_do_not_freeze_compositor() {
     );
     assert!(s.is_alive());
 }
+
+#[test]
+fn fatal_startup_error_is_logged() {
+    // A session logs to the journal, so a failure to start must go through
+    // tracing, not only main's Result.
+    let tmp = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(common::quilti_bin())
+        .args(["--backend", "headless", "--socket", "no/such/dir"])
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env("RUST_LOG", "info")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("ERROR") && err.contains("Wayland socket"), "{err}");
+}

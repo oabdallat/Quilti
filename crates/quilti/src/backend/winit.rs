@@ -49,7 +49,12 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
     let formats = smithay::backend::renderer::ImportDma::dmabuf_formats(backend.renderer());
-    state.enable_dmabuf(formats);
+    let render_dev =
+        smithay::backend::egl::EGLDevice::device_for_display(backend.renderer().egl_context().display())
+            .ok()
+            .and_then(|d| d.try_get_render_node().ok().flatten())
+            .map(|n| n.dev_id());
+    state.enable_dmabuf(formats, render_dev);
     state.output_changed();
     state.backend = Some(Backend::Winit(Box::new(Winit {
         backend,

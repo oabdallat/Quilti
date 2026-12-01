@@ -2,20 +2,33 @@
 
 use smithay::{
     backend::allocator::{dmabuf::Dmabuf, format::FormatSet},
-    wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+    wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
 };
 
 use crate::{backend::Backend, state::Quilti};
 
 impl Quilti {
-    /// Advertises linux-dmabuf with the renderer's formats (once).
-    pub fn enable_dmabuf(&mut self, formats: FormatSet) {
-        if self.dmabuf_global.is_none() {
-            let global = self
-                .dmabuf_state
-                .create_global::<Quilti>(&self.display_handle, formats);
-            self.dmabuf_global = Some(global);
+    /// Advertises linux-dmabuf with the renderer's formats (once). With the
+    /// render device's id, clients get v4 default feedback naming the GPU, which
+    /// Mesa needs to pick hardware rendering instead of falling back to software.
+    pub fn enable_dmabuf(&mut self, formats: FormatSet, render_dev: Option<libc::dev_t>) {
+        if self.dmabuf_global.is_some() {
+            return;
         }
+        let feedback = render_dev.and_then(|dev| {
+            DmabufFeedbackBuilder::new(dev, formats.clone())
+                .build()
+                .inspect_err(|err| tracing::warn!(?err, "dmabuf feedback; using v3"))
+                .ok()
+        });
+        let dh = &self.display_handle;
+        let global = match feedback {
+            Some(fb) => self
+                .dmabuf_state
+                .create_global_with_default_feedback::<Quilti>(dh, &fb),
+            None => self.dmabuf_state.create_global::<Quilti>(dh, formats),
+        };
+        self.dmabuf_global = Some(global);
     }
 }
 
