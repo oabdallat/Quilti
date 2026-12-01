@@ -58,6 +58,8 @@ pub struct Quilti {
     pub backend: Option<Backend>,
     /// Toplevels that exist but have not attached a buffer yet.
     pub pending: crate::shell::PendingWindows,
+    /// Compositor key bindings, checked before keys reach clients.
+    pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
     /// Monotonic counter for [`crate::shell::WindowId`]s.
     pub next_window_id: u64,
 }
@@ -105,6 +107,7 @@ impl Quilti {
             backend: None,
             pending: Default::default(),
             next_window_id: 1,
+            bindings: crate::input::default_bindings(),
         })
     }
 

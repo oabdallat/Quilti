@@ -1,0 +1,130 @@
+//! Nested backend: Quilti runs inside a window on the host desktop.
+
+use std::path::Path;
+
+use smithay::{
+    backend::{
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
+        winit::{self, WinitEvent, WinitGraphicsBackend},
+    },
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    utils::{Rectangle, Transform},
+};
+
+use super::Backend;
+use crate::{render, state::Quilti};
+
+pub struct Winit {
+    backend: WinitGraphicsBackend<GlesRenderer>,
+    output: Output,
+    damage_tracker: OutputDamageTracker,
+}
+
+pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
+    let (backend, winit_loop) =
+        winit::init::<GlesRenderer>().map_err(|e| anyhow::anyhow!("winit init: {e:?}"))?;
+    let mode = Mode {
+        size: backend.window_size(),
+        refresh: 60_000,
+    };
+    let output = Output::new(
+        "WINIT-1".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Quilti".into(),
+            model: "Nested".into(),
+            serial_number: "0".into(),
+        },
+    );
+    output.create_global::<Quilti>(&state.display_handle);
+    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    output.set_preferred(mode);
+    state.space.map_output(&output, (0, 0));
+
+    let damage_tracker = OutputDamageTracker::from_output(&output);
+    state.backend = Some(Backend::Winit(Winit {
+        backend,
+        output,
+        damage_tracker,
+    }));
+
+    state
+        .loop_handle
+        .insert_source(winit_loop, |event, _, state| match event {
+            WinitEvent::Resized { size, .. } => {
+                if let Some(Backend::Winit(w)) = &state.backend {
+                    let mode = Mode {
+                        size,
+                        refresh: 60_000,
+                    };
+                    w.output.change_current_state(Some(mode), None, None, None);
+                    w.output.set_preferred(mode);
+                }
+                state.arrange();
+            }
+            WinitEvent::Input(event) => state.process_input_event(event),
+            WinitEvent::Redraw => state.render_winit(),
+            WinitEvent::CloseRequested => state.loop_signal.stop(),
+            _ => {}
+        })
+        .map_err(|e| anyhow::anyhow!("winit source: {e}"))?;
+    Ok(())
+}
+
+impl Quilti {
+    fn render_winit(&mut self) {
+        let Some(Backend::Winit(mut w)) = self.backend.take() else {
+            return;
+        };
+        if let Err(err) = w.render(self) {
+            tracing::warn!(?err, "winit render failed");
+        }
+        w.backend.window().request_redraw();
+        let output = w.output.clone();
+        self.backend = Some(Backend::Winit(w));
+        render::send_frames(self, &output);
+        self.flush();
+    }
+}
+
+impl Winit {
+    fn render(&mut self, state: &Quilti) -> anyhow::Result<()> {
+        let age = self.backend.buffer_age().unwrap_or(0);
+        {
+            let (renderer, mut fb) = self.backend.bind().map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
+            render::render_output(
+                state,
+                &self.output,
+                renderer,
+                &mut fb,
+                &mut self.damage_tracker,
+                age,
+            )?;
+        }
+        self.backend
+            .submit(None)
+            .map_err(|e| anyhow::anyhow!("submit: {e:?}"))?;
+        Ok(())
+    }
+
+    pub fn screenshot(&mut self, state: &Quilti, path: &Path) -> anyhow::Result<()> {
+        let size = self.backend.window_size();
+        let (renderer, mut fb) = self.backend.bind().map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
+        // Render a full frame (age 0) so the readback is complete.
+        render::render_output(
+            state,
+            &self.output,
+            renderer,
+            &mut fb,
+            &mut self.damage_tracker,
+            0,
+        )?;
+        let mut rgba = render::read_rgba(renderer, &fb, Rectangle::from_size(size))?;
+        // GL reads bottom-up; flip rows so the PNG is upright.
+        let row = size.w as usize * 4;
+        let rows: Vec<Vec<u8>> = rgba.chunks_exact(row).rev().map(<[u8]>::to_vec).collect();
+        rgba = rows.concat();
+        render::write_png(path, size.w as u32, size.h as u32, &rgba)
+    }
+}

@@ -1,6 +1,8 @@
 mod backend;
+mod bindings;
 mod cli;
 mod handlers;
+mod input;
 mod ipc;
 mod render;
 mod shell;
@@ -43,7 +45,7 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
 
     match backend {
         cli::BackendKind::Headless => backend::headless::init(&mut state, (1280, 720))?,
-        cli::BackendKind::Winit => anyhow::bail!("winit backend arrives in task 5"),
+        cli::BackendKind::Winit => backend::winit::init(&mut state)?,
     }
 
     tracing::info!(socket = ?state.socket_name, "listening");
