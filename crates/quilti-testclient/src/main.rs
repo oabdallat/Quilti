@@ -3,6 +3,10 @@
 //! Draws a solid colour at whatever size the compositor configures and prints one
 //! JSON line per configure to stdout.
 
+mod layer;
+mod lock;
+mod x11;
+
 use std::{num::NonZeroU32, time::Duration};
 
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
@@ -44,6 +48,8 @@ struct Args {
     maximized: bool,
     ssd: bool,
     popup: bool,
+    /// Open a popup and grab with a made-up serial after this long.
+    popup_grab_after: Option<Duration>,
 }
 
 fn parse_args() -> Args {
@@ -61,6 +67,7 @@ fn parse_args() -> Args {
         maximized: false,
         ssd: false,
         popup: false,
+        popup_grab_after: None,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -81,6 +88,7 @@ fn parse_args() -> Args {
             "--min" => a.min = size(it.next()),
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
+            "--list-globals" => {}
             "--fullscreen" => a.fullscreen = true,
             "--ssd" => a.ssd = true,
             "--popup" => a.popup = true,
@@ -90,6 +98,9 @@ fn parse_args() -> Args {
             }
             "--hide-after-ms" => {
                 a.hide_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+            }
+            "--popup-grab-after-ms" => {
+                a.popup_grab_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
             }
             "--show-after-ms" => {
                 a.show_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
@@ -104,9 +115,32 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--x11") {
+        return x11::run();
+    }
+    if std::env::args().any(|a| a == "--layer") {
+        let conn = Connection::connect_to_env().expect("connect to compositor");
+        let (globals, queue) = registry_queue_init(&conn).expect("registry");
+        return layer::run(conn, globals, queue);
+    }
+    if std::env::args().any(|a| a == "--lock") {
+        let conn = Connection::connect_to_env().expect("connect to compositor");
+        let (globals, queue) = registry_queue_init(&conn).expect("registry");
+        return lock::run(conn, globals, queue);
+    }
     let args = parse_args();
     let conn = Connection::connect_to_env().expect("connect to compositor");
     let (globals, queue) = registry_queue_init(&conn).expect("registry");
+    if std::env::args().any(|a| a == "--list-globals") {
+        // One JSON line per advertised global, then exit.
+        for g in globals.contents().clone_list() {
+            println!(
+                "{}",
+                serde_json::json!({"global": g.interface, "version": g.version})
+            );
+        }
+        return;
+    }
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
     WaylandSource::new(conn.clone(), queue)
@@ -141,6 +175,8 @@ fn main() {
     let mut app = App {
         registry: RegistryState::new(&globals),
         output: OutputState::new(&globals, &qh),
+        seat: smithay_client_toolkit::seat::SeatState::new(&globals, &qh),
+        seats: Vec::new(),
         shm,
         pool,
         window,
@@ -155,12 +191,25 @@ fn main() {
     };
 
     let start = std::time::Instant::now();
+    let mut grabbed = false;
     while !app.exit {
         event_loop
             .dispatch(Duration::from_millis(16), &mut app)
             .expect("dispatch");
         if args.exit_after.is_some_and(|d| start.elapsed() >= d) {
             break;
+        }
+        if !grabbed && args.popup_grab_after.is_some_and(|d| start.elapsed() >= d) {
+            grabbed = true;
+            // A misbehaving app: a menu grab without any recent input (serial 0).
+            // The grab must come before the popup's first commit.
+            let seat = app.seat.seats().next().or_else(|| app.seats.first().cloned());
+            app.open_popup_with(&qh, |popup| {
+                if let Some(seat) = &seat {
+                    popup.xdg_popup().grab(seat, 0);
+                }
+            });
+            println!("{}", serde_json::json!({"popup_grab": seat.is_some()}));
         }
         if args.hide_after.is_some_and(|d| start.elapsed() >= d) && !app.hidden && !app.shown_again {
             // Unmap: attach a null buffer. Remapping must start with a bufferless commit.
@@ -184,6 +233,8 @@ fn main() {
 struct App {
     registry: RegistryState,
     output: OutputState,
+    seat: smithay_client_toolkit::seat::SeatState,
+    seats: Vec<wayland_client::protocol::wl_seat::WlSeat>,
     shm: Shm,
     pool: SlotPool,
     window: Window,
@@ -268,6 +319,10 @@ impl WindowHandler for App {
 
 impl App {
     fn open_popup(&mut self, qh: &QueueHandle<Self>) {
+        self.open_popup_with(qh, |_| {});
+    }
+
+    fn open_popup_with(&mut self, qh: &QueueHandle<Self>, before_commit: impl FnOnce(&Popup)) {
         let Ok(positioner) = XdgPositioner::new(&self.xdg) else {
             return;
         };
@@ -280,6 +335,7 @@ impl App {
             &self.compositor,
             &self.xdg,
         ) {
+            before_commit(&popup);
             popup.wl_surface().commit();
             self.popup = Some(popup);
         }
@@ -312,8 +368,9 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: i32,
+        factor: i32,
     ) {
+        println!("{}", serde_json::json!({"scale": factor}));
     }
     fn transform_changed(
         &mut self,
@@ -363,7 +420,44 @@ impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, smithay_client_toolkit::seat::SeatState];
+}
+
+impl smithay_client_toolkit::seat::SeatHandler for App {
+    fn seat_state(&mut self) -> &mut smithay_client_toolkit::seat::SeatState {
+        &mut self.seat
+    }
+    fn new_seat(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: wayland_client::protocol::wl_seat::WlSeat,
+    ) {
+        self.seats.push(seat);
+    }
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wayland_client::protocol::wl_seat::WlSeat,
+        _: smithay_client_toolkit::seat::Capability,
+    ) {
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wayland_client::protocol::wl_seat::WlSeat,
+        _: smithay_client_toolkit::seat::Capability,
+    ) {
+    }
+    fn remove_seat(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wayland_client::protocol::wl_seat::WlSeat,
+    ) {
+    }
 }
 
 smithay_client_toolkit::delegate_dispatch2!(App);

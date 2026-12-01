@@ -47,6 +47,15 @@ impl Session {
     }
 
     pub fn start_with(args: &[&str]) -> Session {
+        Self::start_inner(args, false)
+    }
+
+    /// A session that also runs XWayland (other tests skip it: it is slow).
+    pub fn start_x11() -> Session {
+        Self::start_inner(&["--socket", "quilti-test"], true)
+    }
+
+    fn start_inner(args: &[&str], x11: bool) -> Session {
         let runtime_dir = tempfile::tempdir().expect("tempdir");
         std::fs::set_permissions(
             runtime_dir.path(),
@@ -60,6 +69,8 @@ impl Session {
             // Never read the developer's real config.
             .env("XDG_CONFIG_HOME", runtime_dir.path().join("config"))
             .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .envs((!x11).then_some(("QUILTI_NO_XWAYLAND", "1")))
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -135,8 +146,34 @@ impl Session {
     }
 
     pub fn client(&mut self, args: &[&str]) -> u32 {
+        self.client_env(args, &[])
+    }
+
+    /// The X display XWayland serves for this session (`None` if it never
+    /// became ready, e.g. Xwayland is not installed).
+    pub fn xdisplay(&self) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(d) = self.tree()["xdisplay"].as_str() {
+                return Some(d.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// An X11 test client (`--x11` mode) on this session's XWayland.
+    pub fn x11_client(&mut self, args: &[&str]) -> u32 {
+        let display = self.xdisplay().expect("XWayland ready");
+        let mut all = vec!["--x11"];
+        all.extend_from_slice(args);
+        self.client_env(&all, &[("DISPLAY", &display)])
+    }
+
+    pub fn client_env(&mut self, args: &[&str], env: &[(&str, &str)]) -> u32 {
         let child = Command::new(testclient_bin())
             .args(args)
+            .envs(env.iter().copied())
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("WAYLAND_DISPLAY", &self.socket)
             .stdout(Stdio::piped())
@@ -161,6 +198,48 @@ impl Session {
     }
 
     /// JSON lines the client printed so far.
+    /// Runs an external Wayland tool against this session; `None` if it isn't installed.
+    pub fn tool(&self, cmd: &str, args: &[&str], stdin: Option<&str>) -> Option<std::process::Output> {
+        // Output goes through files: tools like wl-copy fork a child that keeps
+        // stdout open, so a pipe would never reach EOF.
+        let out_path = self.runtime_dir.path().join("tool.out");
+        let err_path = self.runtime_dir.path().join("tool.err");
+        let mut child = Command::new(cmd)
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .stdin(Stdio::piped())
+            .stdout(std::fs::File::create(&out_path).unwrap())
+            .stderr(std::fs::File::create(&err_path).unwrap())
+            .spawn()
+            .ok()?;
+        if let Some(text) = stdin {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        drop(child.stdin.take());
+        let status = child.wait().expect("waiting for tool");
+        Some(std::process::Output {
+            status,
+            stdout: std::fs::read(&out_path).unwrap_or_default(),
+            stderr: std::fs::read(&err_path).unwrap_or_default(),
+        })
+    }
+
+    /// Interfaces the compositor advertises.
+    pub fn globals(&self) -> Vec<String> {
+        let out = Command::new(testclient_bin())
+            .arg("--list-globals")
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .output()
+            .expect("listing globals");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["global"].as_str().map(String::from))
+            .collect()
+    }
+
     pub fn client_output(&self, pid: u32) -> Vec<Value> {
         self.outputs
             .iter()
@@ -265,13 +344,26 @@ impl Session {
     pub fn screenshot(&self, path: &Path) -> (u32, u32, Vec<u8>) {
         let reply = self.ipc(serde_json::json!({"cmd": "screenshot", "path": path}));
         assert_eq!(reply, serde_json::json!("ok"));
-        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
-        let mut reader = decoder.read_info().unwrap();
-        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut buf).unwrap();
-        buf.truncate(info.buffer_size());
-        (info.width, info.height, buf)
+        read_png(path)
     }
+}
+
+/// Decodes a PNG to (width, height, RGBA8); RGB images get opaque alpha.
+pub fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    if info.color_type == png::ColorType::Rgb {
+        buf = buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+    }
+    (info.width, info.height, buf)
 }
 
 pub fn pixel(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 4] {

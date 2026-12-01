@@ -25,6 +25,26 @@ pub fn choose_mode(modes: &[ModeInfo]) -> Option<usize> {
         .map(|(i, _)| *i)
 }
 
+/// Like [`choose_mode`], but a configured `(width, height, refresh mHz)` wins:
+/// that size with the closest refresh (the fastest if none is given).
+pub fn choose_mode_with(modes: &[ModeInfo], wanted: Option<(i32, i32, Option<i32>)>) -> Option<usize> {
+    if let Some((w, h, refresh)) = wanted {
+        let found = modes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.w as i32 == w && m.h as i32 == h)
+            .min_by_key(|(_, m)| match refresh {
+                Some(r) => (m.refresh_hz as i64 * 1000 - r as i64).abs(),
+                None => -(m.refresh_hz as i64),
+            })
+            .map(|(i, _)| i);
+        if found.is_some() {
+            return found;
+        }
+    }
+    choose_mode(modes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +56,35 @@ mod tests {
             refresh_hz: hz,
             preferred,
         }
+    }
+
+    #[test]
+    fn configured_mode_wins_with_closest_refresh() {
+        let modes = [
+            m(1920, 1080, 60, true),
+            m(2560, 1440, 60, false),
+            m(2560, 1440, 144, false),
+            m(2560, 1440, 120, false),
+        ];
+        assert_eq!(
+            choose_mode_with(&modes, Some((2560, 1440, Some(144_000)))),
+            Some(2)
+        );
+        assert_eq!(
+            choose_mode_with(&modes, Some((2560, 1440, Some(119_880)))),
+            Some(3)
+        );
+        assert_eq!(
+            choose_mode_with(&modes, Some((2560, 1440, None))),
+            Some(2),
+            "fastest"
+        );
+        assert_eq!(
+            choose_mode_with(&modes, Some((800, 600, None))),
+            Some(0),
+            "unknown size: preferred"
+        );
+        assert_eq!(choose_mode_with(&modes, None), Some(0));
     }
 
     #[test]

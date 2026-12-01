@@ -24,14 +24,22 @@ pub enum Backend {
 impl Quilti {
     /// Renders the current frame and writes it to `path` as PNG.
     pub fn screenshot(&mut self, path: &Path) -> anyhow::Result<()> {
+        let output = self.active_output().ok_or_else(|| anyhow::anyhow!("no output"))?;
+        let (w, h, rgba) = self.capture_output(&output)?;
+        crate::render::write_png(path, w, h, &rgba)
+    }
+
+    /// Renders `output` offscreen as upright RGBA8: (width, height, pixels).
+    pub fn capture_output(
+        &mut self,
+        output: &smithay::output::Output,
+    ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let mut backend = self.backend.take().ok_or_else(|| anyhow::anyhow!("no backend"))?;
         let result = match &mut backend {
-            Backend::Headless(h) => h.screenshot(self, path),
-            Backend::Winit(w) => w.screenshot(self, path),
+            Backend::Headless(h) => h.capture(self, output),
+            Backend::Winit(w) => w.capture(self),
             #[cfg(feature = "udev")]
-            Backend::Udev(_) => Err(anyhow::anyhow!(
-                "screenshots of the real session arrive with screencopy (phase 5)"
-            )),
+            Backend::Udev(u) => u.capture(self, output),
         };
         self.backend = Some(backend);
         result

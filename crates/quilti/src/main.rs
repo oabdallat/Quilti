@@ -2,14 +2,17 @@ mod backend;
 mod bindings;
 mod cli;
 mod config;
+mod focus;
 mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod outputs;
 mod process;
 mod render;
 mod shell;
 mod state;
+mod xwayland;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
@@ -59,6 +62,7 @@ fn run(
     let mut event_loop: EventLoop<'static, Quilti> = EventLoop::try_new()?;
     let display: Display<Quilti> = Display::new()?;
     let mut state = Quilti::new(&mut event_loop, display, socket.as_deref())?;
+    state.session = session;
     let mut autostart = Vec::new();
 
     match backend {
@@ -80,6 +84,7 @@ fn run(
     }
     tracing::info!(socket = ?state.socket_name, "listening");
     let ipc_path = ipc::init(&mut state)?;
+    state.start_xwayland();
     // SAFETY: single-threaded at this point; children inherit our socket name.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
     if session {
@@ -97,7 +102,9 @@ fn run(
 
     let signal = event_loop.get_signal();
     ctrlc_stop(&event_loop, signal)?;
-    let result = event_loop.run(None, &mut state, |_| {});
+    // After every batch of events: send what we queued for clients. Rendering
+    // is on demand now, so it can't be relied on to flush.
+    let result = event_loop.run(None, &mut state, |state| state.flush());
     let _ = std::fs::remove_file(&ipc_path);
     result?;
     tracing::info!("bye");

@@ -15,7 +15,7 @@ jobs:
           git rust cargo clippy rustfmt gcc pkgconf
           wayland-devel libxkbcommon-devel pixman-devel mesa-libEGL-devel mesa-libgbm-devel
           libinput-devel libseat-devel systemd-devel libdrm-devel libdisplay-info-devel
-          mesa-dri-drivers
+          mesa-dri-drivers wl-clipboard grim xorg-x11-server-Xwayland
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:

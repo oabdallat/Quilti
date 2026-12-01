@@ -22,6 +22,52 @@ pub struct Config {
     pub bindings: std::collections::BTreeMap<String, String>,
     /// Commands run once at start-up.
     pub autostart: Vec<String>,
+    /// Per-monitor settings, `[[output]]` tables matched by connector name.
+    pub output: Vec<OutputConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OutputConfig {
+    /// Connector name, e.g. `eDP-1`, `DP-2`, `HDMI-A-1`.
+    pub name: String,
+    /// `WIDTHxHEIGHT` or `WIDTHxHEIGHT@HZ`; the monitor's preferred mode if unset.
+    pub mode: Option<String>,
+    /// 1.0, 1.25, 1.5, 2.0, …
+    pub scale: Option<f64>,
+    /// Top-left corner in the global (logical) space; left-to-right if unset.
+    pub position: Option<[i32; 2]>,
+    pub enabled: bool,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        OutputConfig {
+            name: String::new(),
+            mode: None,
+            scale: None,
+            position: None,
+            enabled: true,
+        }
+    }
+}
+
+/// `"2560x1440@144"` → (2560, 1440, Some(144000 mHz)); `"1920x1080"` → no refresh.
+pub fn parse_mode(s: &str) -> Option<(i32, i32, Option<i32>)> {
+    let (size, hz) = match s.split_once('@') {
+        Some((size, hz)) => (size, Some(hz)),
+        None => (s, None),
+    };
+    let (w, h) = size.split_once('x')?;
+    let (w, h): (i32, i32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let refresh = match hz {
+        Some(hz) => Some((hz.trim().parse::<f64>().ok()? * 1000.0).round() as i32),
+        None => None,
+    };
+    Some((w, h, refresh))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -95,6 +141,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("float_rules", &["app_ids", "titles"]),
     ("bindings", &[]),
     ("autostart", &[]),
+    ("output", &["name", "mode", "scale", "position", "enabled"]),
 ];
 
 impl Config {
@@ -107,7 +154,13 @@ impl Config {
             match KNOWN.iter().find(|(k, _)| k == key) {
                 None => warnings.push(format!("unknown key `{key}`")),
                 Some((_, fields)) if !fields.is_empty() => {
-                    if let Some(t) = value.as_table() {
+                    // A table, or an array of tables (`[[output]]`).
+                    let tables: Vec<&toml::Table> = match value {
+                        toml::Value::Table(t) => vec![t],
+                        toml::Value::Array(a) => a.iter().filter_map(toml::Value::as_table).collect(),
+                        _ => vec![],
+                    };
+                    for t in tables {
                         for k in t.keys().filter(|k| !fields.contains(&k.as_str())) {
                             warnings.push(format!("unknown key `{key}.{k}`"));
                         }
@@ -120,6 +173,11 @@ impl Config {
             .try_into()
             .map_err(|e: toml::de::Error| describe(text, &e))?;
         Ok((config, warnings))
+    }
+
+    #[cfg(test)]
+    pub fn output_config(&self, name: &str) -> Option<&OutputConfig> {
+        self.output.iter().find(|o| o.name == name)
     }
 
     pub fn path() -> PathBuf {
@@ -169,6 +227,10 @@ impl Config {
 impl crate::state::Quilti {
     /// Applies a config: bindings, rules, gaps, colours, keyboard. Returns warnings.
     pub fn apply_config(&mut self, config: &Config) -> Vec<String> {
+        if self.output_configs != config.output {
+            self.output_configs = config.output.clone();
+            self.reconfigure_outputs();
+        }
         let (bindings, mut warnings) = config.bindings(self.nested);
         self.bindings = bindings;
         let app_ids: Vec<&str> = config.float_rules.app_ids.iter().map(String::as_str).collect();
@@ -178,7 +240,7 @@ impl crate::state::Quilti {
             Err(e) => warnings.push(format!("float_rules: {e}")),
         }
         let [outer, inner] = config.general.gaps;
-        self.shell.desktop.set_gaps(quilti_layout::Gaps {
+        self.shell.screens.set_gaps(quilti_layout::Gaps {
             outer: outer.max(0),
             inner: inner.max(0),
         });
@@ -241,6 +303,51 @@ pub fn parse_color(s: &str) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_output_section() {
+        let (cfg, warnings) = Config::parse(
+            r#"
+[[output]]
+name = "DP-1"
+mode = "2560x1440@144"
+scale = 1.5
+position = [1920, 0]
+
+[[output]]
+name = "eDP-1"
+enabled = false
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.output.len(), 2);
+        let dp = cfg.output_config("DP-1").unwrap();
+        assert_eq!(dp.mode.as_deref(), Some("2560x1440@144"));
+        assert_eq!(dp.scale, Some(1.5));
+        assert_eq!(dp.position, Some([1920, 0]));
+        assert!(dp.enabled);
+        assert!(!cfg.output_config("eDP-1").unwrap().enabled);
+        assert!(cfg.output_config("HDMI-A-1").is_none());
+    }
+
+    #[test]
+    fn mode_string_parses() {
+        assert_eq!(parse_mode("2560x1440@144"), Some((2560, 1440, Some(144_000))));
+        assert_eq!(parse_mode("1920x1080@59.94"), Some((1920, 1080, Some(59_940))));
+        assert_eq!(parse_mode("1920x1080"), Some((1920, 1080, None)));
+        assert_eq!(parse_mode("big"), None);
+        assert_eq!(parse_mode("0x0"), None);
+    }
+
+    #[test]
+    fn unknown_output_key_warns() {
+        let (_, warnings) = Config::parse("[[output]]\nname = \"DP-1\"\nrotate = 90\n").unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("output.rotate")),
+            "{warnings:?}"
+        );
+    }
 
     const FULL: &str = r##"
 autostart = ["waybar"]

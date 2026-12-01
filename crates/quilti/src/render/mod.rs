@@ -60,7 +60,53 @@ where
     };
     let scale = output.current_scale().fractional_scale();
     let rel = |x: i32, y: i32, w: i32, h: i32| (x - out_geo.loc.x, y - out_geo.loc.y, w, h);
-    decor.begin();
+    decor.begin(scale);
+    if state.is_locked() {
+        // Only the locker. Behind it: black, or dark red if the locker died.
+        if let Some(surface) = state.lock_surface(output) {
+            out.extend(
+                smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+                    renderer,
+                    &surface,
+                    (0, 0),
+                    scale,
+                    1.0,
+                    smithay::backend::renderer::element::Kind::Unspecified,
+                )
+                .into_iter()
+                .map(QuiltiElement::Surface),
+            );
+        }
+        let bg = if state.lock_abandoned() {
+            [128.0 / 255.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        out.push(
+            decor
+                .solid((0, 0), (0, 0, out_geo.size.w, out_geo.size.h), bg)
+                .into(),
+        );
+        decor.end();
+        return out;
+    }
+    let upper = state.upper_layers(output);
+    layer_elements(output, renderer, upper, scale, &mut out);
+    // X11 menus and tooltips, where they asked to be.
+    for window in state.xwayland.overlays.iter().rev() {
+        if let Some(loc) = state.space.element_location(window) {
+            let loc = (loc - out_geo.loc).to_physical_precise_round(scale);
+            let elements: Vec<QuiltiElement<R>> =
+                smithay::backend::renderer::element::AsRenderElements::render_elements(
+                    window,
+                    renderer,
+                    loc,
+                    scale.into(),
+                    1.0,
+                );
+            out.extend(elements);
+        }
+    }
 
     if let Some(r) = state.drop_preview {
         let a = state.accent;
@@ -68,8 +114,15 @@ where
         out.push(decor.solid((0, 0), rel(r.x, r.y, r.w, r.h), c).into());
     }
 
-    let ws = state.ws_ref();
-    let placements = ws.placements();
+    // This output's visible workspace; only the focused output shows focus.
+    let Some(desktop) = state.shell.screens.desktop(&output.name()) else {
+        decor.end();
+        return out;
+    };
+    let is_active = state.shell.screens.active_output() == Some(output.name().as_str());
+    let ws = desktop.current_ref();
+    let mut placements = ws.placements();
+    placements.iter_mut().for_each(|p| p.focused &= is_active);
     let stacks = ws.stacks();
     let windows: Vec<_> = state.space.elements().cloned().collect();
     for window in windows.iter().rev() {
@@ -163,15 +216,72 @@ where
             out.extend(surfaces);
         }
     }
+    {
+        use smithay::wayland::shell::wlr_layer::Layer as L;
+        layer_elements(output, renderer, &[L::Bottom, L::Background], scale, &mut out);
+    }
     decor.end();
     out
+}
+
+/// Appends the surfaces of `layers` (in that order, topmost surface first).
+fn layer_elements<R>(
+    output: &Output,
+    renderer: &mut R,
+    layers: &[smithay::wayland::shell::wlr_layer::Layer],
+    scale: f64,
+    out: &mut Vec<QuiltiElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Texture + Send + 'static,
+{
+    let map = smithay::desktop::layer_map_for_output(output);
+    for layer in layers {
+        for surface in map.layers_on(*layer).rev() {
+            let Some(geo) = map.layer_geometry(surface) else {
+                continue;
+            };
+            let loc = geo.loc.to_physical_precise_round(scale);
+            let elements: Vec<QuiltiElement<R>> =
+                smithay::backend::renderer::element::AsRenderElements::render_elements(
+                    surface,
+                    renderer,
+                    loc,
+                    scale.into(),
+                    1.0,
+                );
+            out.extend(elements);
+        }
+    }
 }
 
 /// Tells clients on `output` that now is a good time to draw their next frame.
 pub fn send_frames(state: &Quilti, output: &Output) {
     let now = state.start_time.elapsed();
+    let scale = output.current_scale().fractional_scale();
     for window in state.space.elements() {
+        if !state.space.outputs_for_element(window).contains(output) {
+            continue;
+        }
         window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        // Fractional-scale clients render for the monitor they are on.
+        window.with_surfaces(|_, states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
+    }
+    if let Some(surface) = state.lock_surface(output) {
+        smithay::desktop::utils::send_frames_surface_tree(
+            &surface,
+            output,
+            now,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        layer.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
     }
 }
 

@@ -53,7 +53,7 @@ use smithay_drm_extras::{
 use super::{
     Backend,
     cursor::{CursorChoice, CursorImage, CursorKind, cursor_choice},
-    modes::{ModeInfo, choose_mode},
+    modes::{ModeInfo, choose_mode_with},
 };
 use crate::{
     render::{self, DecorCache, QuiltiElement},
@@ -72,6 +72,10 @@ struct Surface {
     drm: Drm,
     /// A frame is queued and its VBlank hasn't arrived yet.
     pending: bool,
+    /// The redraw generation this monitor last showed.
+    rendered_gen: u64,
+    /// A render is already queued as an idle callback.
+    scheduled: bool,
 }
 
 pub struct Udev {
@@ -252,18 +256,19 @@ impl Quilti {
                 preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
             })
             .collect();
-        let Some(index) = choose_mode(&infos) else {
+        let cfg = self.output_configs.iter().find(|c| c.name == name).cloned();
+        if cfg.as_ref().is_some_and(|c| !c.enabled) {
+            tracing::info!(%name, "monitor disabled in config");
+            return;
+        }
+        let wanted = cfg
+            .and_then(|c| c.mode)
+            .and_then(|m| crate::config::parse_mode(&m));
+        let Some(index) = choose_mode_with(&infos, wanted) else {
             tracing::warn!(%name, "connector has no usable mode; skipping");
             return;
         };
         let drm_mode = modes[index];
-        let x = self
-            .space
-            .outputs()
-            .filter_map(|o| self.space.output_geometry(o))
-            .map(|g| g.loc.x + g.size.w)
-            .max();
-        let dh = self.display_handle.clone();
         let Some(u) = self.udev() else { return };
         let device = u.manager.device();
         let info = display_info::for_connector(device, connector.handle());
@@ -280,15 +285,8 @@ impl Quilti {
             },
         );
         let wl_mode = WlMode::from(drm_mode);
-        let position = (x.unwrap_or(0), 0);
-        output.create_global::<Quilti>(&dh);
         output.set_preferred(wl_mode);
-        output.change_current_state(
-            Some(wl_mode),
-            Some(Transform::Normal),
-            None,
-            Some(position.into()),
-        );
+        output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, None);
         let planes = device.planes(&crtc).ok();
         let drm = u
             .manager
@@ -316,9 +314,12 @@ impl Quilti {
                 output: output.clone(),
                 drm,
                 pending: false,
+                rendered_gen: 0,
+                scheduled: false,
             },
         );
-        self.space.map_output(&output, position);
+        // Global, configured scale/position (or right of the others), workspaces.
+        self.add_output(&output);
         self.loop_handle.insert_idle(move |state| state.udev_render(crtc));
     }
 
@@ -326,7 +327,7 @@ impl Quilti {
         let Some(u) = self.udev() else { return };
         if let Some(surface) = u.surfaces.remove(&crtc) {
             tracing::info!(name = surface.output.name(), "monitor off");
-            self.space.unmap_output(&surface.output);
+            self.remove_output(&surface.output);
         }
     }
 
@@ -341,15 +342,21 @@ impl Quilti {
         self.udev_render(crtc);
     }
 
-    /// Renders one monitor if it has no frame in flight. With nothing new to
-    /// show, tries again a frame later so client frame callbacks keep flowing.
+    /// Renders one monitor if something changed since it last rendered and it
+    /// has no frame in flight (then its VBlank renders it).
     fn udev_render(&mut self, crtc: crtc::Handle) {
         let Some(Backend::Udev(mut u)) = self.backend.take() else {
             return;
         };
         let mut retry = None;
+        let mut empty = false;
+        let generation = self.redraw_gen;
+        if let Some(s) = u.surfaces.get_mut(&crtc) {
+            s.scheduled = false;
+        }
         if let Some(surface) = u.surfaces.get_mut(&crtc)
             && !surface.pending
+            && surface.rendered_gen != generation
             && u.session.is_active()
         {
             let output = surface.output.clone();
@@ -377,6 +384,7 @@ impl Quilti {
                 Ok(result) if !result.is_empty => match surface.drm.queue_frame(()) {
                     Ok(()) => {
                         surface.pending = true;
+                        surface.rendered_gen = generation;
                         retry = retry_delay(FrameOutcome::Queued);
                     }
                     Err(err) => {
@@ -385,15 +393,39 @@ impl Quilti {
                     }
                 },
                 Ok(_) => {
-                    let refresh_mhz = output.current_mode().map(|m| m.refresh).unwrap_or(60_000);
-                    retry = retry_delay(FrameOutcome::Empty { refresh_mhz });
+                    surface.rendered_gen = generation;
+                    retry = retry_delay(FrameOutcome::Empty);
+                    empty = true;
                 }
                 Err(err) => {
                     tracing::warn!(?err, "render failed");
                     retry = retry_delay(FrameOutcome::RenderFailed);
                 }
             }
-            render::send_frames(self, &output);
+            self.frames += 1;
+            if empty {
+                // Nothing reached the screen, so no VBlank paces the clients:
+                // answer their frame callbacks one refresh later, not at once,
+                // or a client drawing invisibly (behind the lock, under a
+                // fullscreen window) would spin.
+                let refresh_mhz = output
+                    .current_mode()
+                    .map(|m| m.refresh)
+                    .unwrap_or(60_000)
+                    .max(1000);
+                let delay = Duration::from_micros(1_000_000_000 / refresh_mhz as u64);
+                let later = output.clone();
+                let _ = self
+                    .loop_handle
+                    .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                        render::send_frames(state, &later);
+                        state.flush();
+                        TimeoutAction::Drop
+                    });
+            } else {
+                self.capture_rendered(&output);
+                render::send_frames(self, &output);
+            }
         }
         self.backend = Some(Backend::Udev(u));
         if let Some(delay) = retry {
@@ -436,9 +468,34 @@ impl Quilti {
                 }
                 for s in u.surfaces.values_mut() {
                     s.pending = false;
+                    // The screen content is gone: draw everything again.
+                    s.rendered_gen = 0;
                 }
                 self.loop_handle.insert_idle(|state| state.udev_render_all());
             }
+        }
+    }
+
+    /// Something changed: render each idle monitor once, soon. Monitors with
+    /// a flip in flight render on their VBlank instead.
+    pub fn udev_kick(&mut self) {
+        let Some(Backend::Udev(u)) = self.backend.as_mut() else {
+            return;
+        };
+        if !u.session.is_active() {
+            return;
+        }
+        let idle: Vec<crtc::Handle> = u
+            .surfaces
+            .iter_mut()
+            .filter(|(_, s)| !s.pending && !s.scheduled)
+            .map(|(crtc, s)| {
+                s.scheduled = true;
+                *crtc
+            })
+            .collect();
+        for crtc in idle {
+            self.loop_handle.insert_idle(move |state| state.udev_render(crtc));
         }
     }
 
@@ -465,25 +522,20 @@ impl Quilti {
 /// How a render attempt for one output ended.
 #[derive(Debug, Clone, Copy)]
 enum FrameOutcome {
-    /// A page flip is queued; its VBlank schedules the next frame.
+    /// A page flip is queued; its VBlank renders the next frame if needed.
     Queued,
     QueueFailed,
-    /// Nothing changed; poll again after one refresh (`refresh_mhz` = mHz).
-    Empty {
-        refresh_mhz: i32,
-    },
+    /// Nothing visible changed; the next change schedules a render.
+    Empty,
     RenderFailed,
 }
 
-/// When to try rendering again. Every outcome without a pending page flip must
-/// schedule a retry, or that output never updates again.
+/// When to try rendering again. Failures retry soon, or that output would
+/// never update again; success waits for VBlank or the next change.
 fn retry_delay(outcome: FrameOutcome) -> Option<Duration> {
     match outcome {
-        FrameOutcome::Queued => None,
+        FrameOutcome::Queued | FrameOutcome::Empty => None,
         FrameOutcome::QueueFailed | FrameOutcome::RenderFailed => Some(Duration::from_millis(16)),
-        FrameOutcome::Empty { refresh_mhz } => Some(Duration::from_micros(
-            1_000_000_000 / refresh_mhz.max(1000) as u64,
-        )),
     }
 }
 
@@ -528,7 +580,11 @@ fn cursor_elements(
             );
         }
         _ => {
-            let loc = (pos.x - image.hotspot.0 as f64, pos.y - image.hotspot.1 as f64);
+            // The theme image is in physical pixels; only the position scales.
+            let loc = (
+                pos.x * scale - image.hotspot.0 as f64,
+                pos.y * scale - image.hotspot.1 as f64,
+            );
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 loc,
@@ -541,6 +597,42 @@ fn cursor_elements(
                 out.push(QuiltiElement::Text(e));
             }
         }
+    }
+}
+
+impl Udev {
+    /// Renders `output` into an offscreen texture and reads it back as RGBA8
+    /// (screenshots and screen capture). Not verified on hardware yet.
+    pub fn capture(&mut self, state: &Quilti, output: &Output) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        use smithay::backend::renderer::{Bind, Offscreen, damage::OutputDamageTracker, gles::GlesTexture};
+        let mode = output
+            .current_mode()
+            .ok_or_else(|| anyhow::anyhow!("output has no mode"))?;
+        let size = mode.size;
+        let mut texture: GlesTexture = self
+            .renderer
+            .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
+            .map_err(|e| anyhow::anyhow!("offscreen buffer: {e:?}"))?;
+        let mut tracker = OutputDamageTracker::from_output(output);
+        let mut fb = self
+            .renderer
+            .bind(&mut texture)
+            .map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
+        render::render_output(
+            state,
+            &mut self.decor,
+            output,
+            &mut self.renderer,
+            &mut fb,
+            &mut tracker,
+            0,
+        )?;
+        let rgba = render::read_rgba(
+            &mut self.renderer,
+            &fb,
+            smithay::utils::Rectangle::from_size(size),
+        )?;
+        Ok((size.w as u32, size.h as u32, rgba))
     }
 }
 
@@ -559,13 +651,7 @@ mod tests {
             Some(Duration::from_millis(16))
         );
         assert_eq!(retry_delay(FrameOutcome::Queued), None);
-        assert_eq!(
-            retry_delay(FrameOutcome::Empty { refresh_mhz: 60_000 }),
-            Some(Duration::from_micros(16_666))
-        );
-        assert_eq!(
-            retry_delay(FrameOutcome::Empty { refresh_mhz: 0 }),
-            Some(Duration::from_secs(1))
-        );
+        // Nothing changed on screen: wait for the next change, don't poll.
+        assert_eq!(retry_delay(FrameOutcome::Empty), None);
     }
 }

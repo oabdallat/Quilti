@@ -80,6 +80,30 @@ pub struct Quilti {
     pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
+    /// Clipboard managers, activation, idle, scaling and other small protocols.
+    pub protocols: crate::handlers::protocols::Protocols,
+    pub layer_shell_state: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
+    /// A layer surface the user clicked (keyboard `OnDemand`), e.g. a bar's search box.
+    pub layer_focus: Option<WlSurface>,
+    pub session_lock_state: smithay::wayland::session_lock::SessionLockManagerState,
+    /// Screen lock: while locked only the locker is drawn and gets input.
+    pub lock: crate::handlers::session_lock::LockState,
+    /// Screen capture (ext-image-copy-capture).
+    pub capture: crate::handlers::capture::Capture,
+    /// `[[output]]` sections of the config.
+    pub output_configs: Vec<crate::config::OutputConfig>,
+    /// Each output's wl_output global, by output name.
+    pub output_globals:
+        std::collections::HashMap<String, smithay::reexports::wayland_server::backend::GlobalId>,
+    /// X11 apps.
+    pub xwayland: crate::xwayland::Xwayland,
+    /// Started as a login session (`--session`).
+    pub session: bool,
+    /// Render passes so far (all outputs).
+    pub frames: u64,
+    /// Bumped whenever something on screen may have changed; backends render
+    /// only when their last rendered generation is behind.
+    pub redraw_gen: u64,
 }
 
 impl Quilti {
@@ -100,6 +124,12 @@ impl Quilti {
         let xdg_decoration_state =
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
+        let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
+        let capture = crate::handlers::capture::Capture::new(&dh);
+        let xwayland = crate::xwayland::Xwayland::new(&dh);
+        let session_lock_state =
+            smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)
@@ -138,6 +168,18 @@ impl Quilti {
             _xdg_decoration_state: xdg_decoration_state,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             dmabuf_global: None,
+            protocols,
+            layer_shell_state,
+            layer_focus: None,
+            session_lock_state,
+            lock: Default::default(),
+            capture,
+            output_configs: Vec::new(),
+            output_globals: Default::default(),
+            xwayland,
+            session: false,
+            frames: 0,
+            redraw_gen: 1,
         })
     }
 
@@ -184,18 +226,62 @@ impl Quilti {
         Ok(name)
     }
 
-    /// Every output's rectangle unioned; the first output is the "primary" for now.
+    /// Something may have changed on screen: render again (soon, once).
+    pub fn queue_redraw(&mut self) {
+        self.redraw_gen = self.redraw_gen.wrapping_add(1);
+        match &mut self.backend {
+            Some(crate::backend::Backend::Winit(w)) => w.request_redraw(),
+            #[cfg(feature = "udev")]
+            Some(crate::backend::Backend::Udev(_)) => self.udev_kick(),
+            _ => {}
+        }
+    }
+
+    /// The output with keyboard focus (where new windows open), else the first.
+    pub fn active_output(&self) -> Option<Output> {
+        let name = self.shell.screens.active_output();
+        self.space
+            .outputs()
+            .find(|o| Some(o.name().as_str()) == name)
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
+
+    /// The first output (the only one nested).
     pub fn primary_output(&self) -> Option<Output> {
         self.space.outputs().next().cloned()
     }
 
     /// Topmost surface under `pos`, with that surface's origin in global coordinates.
+    /// Order: overlay and top layers (top hidden under fullscreen), windows,
+    /// then bottom and background layers.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space.element_under(pos).and_then(|(window, location)| {
-            window
-                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                .map(|(s, p)| (s, (p + location).to_f64()))
-        })
+        use smithay::wayland::shell::wlr_layer::Layer;
+        if self.is_locked() {
+            let output = self.space.output_under(pos).next()?;
+            let origin = self.space.output_geometry(output)?.loc.to_f64();
+            let surface = self.lock_surface(output)?;
+            return smithay::desktop::utils::under_from_surface_tree(
+                &surface,
+                pos - origin,
+                (0, 0),
+                WindowSurfaceType::ALL,
+            )
+            .map(|(s, p)| (s, p.to_f64() + origin));
+        }
+        let upper = match self.space.output_under(pos).next() {
+            Some(o) => self.upper_layers(o),
+            None => &[],
+        };
+        self.layer_surface_under(pos, upper)
+            .or_else(|| {
+                self.space.element_under(pos).and_then(|(window, location)| {
+                    window
+                        .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                        .map(|(s, p)| (s, (p + location).to_f64()))
+                })
+            })
+            .or_else(|| self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background]))
     }
 
     /// Flushes pending events to clients. Called after every render.

@@ -45,14 +45,20 @@ impl XdgShellHandler for Quilti {
         let Some(seat) = Seat::<Quilti>::from_resource(&seat) else {
             return;
         };
+        // A menu grab takes the keyboard: never while locked, and only in
+        // answer to real input (a held button, or a key while focused).
+        if self.is_locked() || !self.popup_grab_allowed(&seat, &surface, serial) {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
-        if self.window_for_surface(&root).is_none() {
+        if self.window_for_surface(&root).is_none() && self.layer_namespace(&root).is_none() {
             return;
         }
-        let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
+        let Ok(mut grab) = self.popups.grab_popup(root.into(), kind, &seat, serial) else {
             return;
         };
         if let Some(keyboard) = seat.get_keyboard() {
@@ -204,25 +210,68 @@ impl Quilti {
         }
     }
 
+    /// The serial must come from input the popup's client received: a press
+    /// that is still held (click grab), or keyboard focus it has had since.
+    fn popup_grab_allowed(
+        &self,
+        seat: &smithay::input::Seat<Quilti>,
+        popup: &PopupSurface,
+        serial: Serial,
+    ) -> bool {
+        use smithay::reexports::wayland_server::Resource;
+        let client = popup.wl_surface().client();
+        let same_client = |s: &WlSurface| s.client() == client;
+        let pointer_ok = seat.get_pointer().is_some_and(|p| {
+            p.has_grab(serial)
+                && p.grab_start_data()
+                    .and_then(|d| d.focus)
+                    .is_some_and(|(s, _)| same_client(&s))
+        });
+        let keyboard_ok = seat.get_keyboard().is_some_and(|k| {
+            k.current_focus()
+                .and_then(|f| f.surface())
+                .is_some_and(|s| same_client(&s))
+                && k.last_enter()
+                    .is_some_and(|enter| serial.is_no_older_than(&enter))
+        });
+        pointer_ok || keyboard_ok
+    }
+
     fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(window) = self.window_for_surface(&root) else {
+        let output = self
+            .window_for_surface(&root)
+            .and_then(|w| self.space.outputs_for_element(&w).first().cloned())
+            .or_else(|| self.active_output());
+        let Some(output) = output else {
             return;
         };
-        let Some(output) = self.primary_output() else {
+        let Some(output_geo) = self.space.output_geometry(&output) else {
             return;
         };
-        let (Some(output_geo), Some(window_geo)) = (
-            self.space.output_geometry(&output),
-            self.space.element_geometry(&window),
-        ) else {
-            return;
+        // Where the popup's root (a window or a layer surface such as a bar) sits.
+        let root_loc = match self.window_for_surface(&root) {
+            Some(window) => match self.space.element_geometry(&window) {
+                Some(geo) => geo.loc,
+                None => return,
+            },
+            None => {
+                let map = smithay::desktop::layer_map_for_output(&output);
+                let Some(layer) = map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                else {
+                    return;
+                };
+                match map.layer_geometry(layer) {
+                    Some(geo) => output_geo.loc + geo.loc,
+                    None => return,
+                }
+            }
         };
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= window_geo.loc;
+        target.loc -= root_loc;
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });

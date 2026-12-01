@@ -14,7 +14,7 @@ examples (MIT) are the only code it builds on.
 | 2 | Tiling core (split tree, focus, move, orientation, float, close) | done |
 | 3 | Workspaces, stacks, mouse drag/resize, gaps, active hint, float rules, config | done |
 | 4 | Real session (DRM/KMS, libinput, libseat), `quilti.desktop` | built; awaiting hardware check ([checklist](docs/testing/real-session.md)) |
-| 5 | Daily driver: multi-monitor, XWayland, layer-shell, lock, screencast, clipboard, HiDPI | planned |
+| 5 | Daily driver: multi-monitor, XWayland, layer-shell, lock, screencast, clipboard, HiDPI | built and tested headless/nested; hardware checks in the [checklist](docs/testing/real-session.md) |
 
 Design: [`docs/superpowers/specs/2026-12-01-quilti-design.md`](docs/superpowers/specs/2026-12-01-quilti-design.md)
 
@@ -22,7 +22,8 @@ Design: [`docs/superpowers/specs/2026-12-01-quilti-design.md`](docs/superpowers/
 
 ```sh
 sudo dnf install rust cargo wayland-devel libxkbcommon-devel pixman-devel mesa-libEGL-devel \
-  mesa-libgbm-devel libinput-devel libseat-devel systemd-devel libdrm-devel libdisplay-info-devel foot
+  mesa-libgbm-devel libinput-devel libseat-devel systemd-devel libdrm-devel libdisplay-info-devel foot \
+  xorg-x11-server-Xwayland xdg-desktop-portal-wlr
 cargo build --release
 ```
 
@@ -76,6 +77,23 @@ title bar closes the window.
 **Nested inside KDE (or any desktop), use Alt instead of Super**, because the host desktop grabs
 Super shortcuts. Set `QUILTI_NESTED_MOD=super` to keep Super.
 
+## What works with it
+
+- **Bars, launchers, notifications, wallpapers** (wlr-layer-shell): waybar, fuzzel, mako, swaybg, …
+  Bars' exclusive zones shrink the tiling area; fullscreen windows cover the top layer.
+- **Screen locking** (ext-session-lock): swaylock, hyprlock. A crashed locker leaves the screen
+  locked (dark red) until a new locker starts.
+- **Screenshots and screen sharing** (ext-image-copy-capture): grim, and through
+  xdg-desktop-portal-wlr for browsers, OBS and Spectacle's portal mode.
+- **Clipboard** (data device, primary selection, wlr/ext data control): wl-copy/wl-paste,
+  clipboard managers; X11 and Wayland apps share the clipboard.
+- **X11 apps** (XWayland): tiled like Wayland apps; dialogs float. `QUILTI_NO_XWAYLAND=1` turns it off.
+- **Several monitors**: each has its own nine workspaces; Super+arrows cross monitors at the edge;
+  unplugging moves windows to the remaining monitor and plugging back returns them.
+- **HiDPI**: per-monitor scale (fractional too), title bars and text drawn sharp.
+- Also: xdg-activation, idle inhibit/notify, keyboard shortcut inhibit (VMs, remote desktops),
+  pointer constraints and relative pointer (games), cursor-shape, viewporter, presentation time.
+
 ## Configuration
 
 `~/.config/quilti/config.toml` (all optional; `quilti msg '{"cmd":"reload"}'` re-reads it):
@@ -104,6 +122,16 @@ titles = ["^Picture-in-Picture$"]
 "Super+B" = "spawn firefox"
 "Super+Return" = "terminal"
 "Super+T" = "none"            # remove a default
+
+[[output]]                    # one per monitor, by connector name (see `get_tree` "outputs")
+name = "DP-1"
+mode = "2560x1440@144"        # else the monitor's preferred mode
+scale = 1.5
+position = [1920, 0]          # else placed right of the others
+
+[[output]]
+name = "eDP-1"
+enabled = false
 ```
 
 ## IPC

@@ -37,7 +37,28 @@ pub enum Request {
     Screenshot {
         path: PathBuf,
     },
+    /// Plug (`add`) or unplug (`remove`) a virtual monitor (headless, test hooks).
+    #[cfg(feature = "test-hooks")]
+    TestOutput {
+        op: String,
+        name: String,
+        #[serde(default)]
+        w: i32,
+        #[serde(default)]
+        h: i32,
+    },
     Quit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// 1-based visible workspace.
+    pub workspace: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +94,19 @@ pub struct TreeInfo {
     /// Where a dragged tile would land, while dragging.
     pub drop_preview: Option<RectInfo>,
     pub placements: Vec<PlacementInfo>,
+    /// `window:<id>`, `layer:<namespace>`, `lock` or null.
+    pub keyboard_focus: Option<String>,
+    /// Same format, for the surface under the pointer that has its focus.
+    pub pointer_focus: Option<String>,
+    /// A screen locker holds the session.
+    pub locked: bool,
+    /// The focused output.
+    pub output: Option<String>,
+    pub outputs: Vec<OutputInfo>,
+    /// XWayland's X display (`:N`) once it is ready.
+    pub xdisplay: Option<String>,
+    /// Render passes so far (all outputs): lets tests see idle behaviour.
+    pub frames: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,7 +216,18 @@ impl Quilti {
 
     pub fn handle_ipc_line(&mut self, line: &str) -> Reply {
         match parse_request(line) {
-            Ok(req) => self.handle_request(req),
+            Ok(req) => {
+                // Queries and screenshots change nothing on screen.
+                let changes = !matches!(
+                    req,
+                    Request::GetWindows | Request::GetTree | Request::Screenshot { .. }
+                );
+                let reply = self.handle_request(req);
+                if changes {
+                    self.queue_redraw();
+                }
+                reply
+            }
             Err(message) => Reply::Error { message },
         }
     }
@@ -208,6 +253,17 @@ impl Quilti {
                 Ok(()) => Reply::Ok,
                 Err(e) => Reply::Error {
                     message: format!("{e:#}"),
+                },
+            },
+            #[cfg(feature = "test-hooks")]
+            Request::TestOutput { op, name, w, h } => match op.as_str() {
+                "add" if w > 0 && h > 0 => {
+                    self.headless_add_output(&name, (w, h));
+                    Reply::Ok
+                }
+                "remove" if self.headless_remove_output(&name) => Reply::Ok,
+                _ => Reply::Error {
+                    message: format!("test_output: bad request {op} {name}"),
                 },
             },
             #[cfg(feature = "test-hooks")]
@@ -261,8 +317,59 @@ impl Quilti {
     pub fn tree_info(&self) -> TreeInfo {
         use quilti_layout::Layer;
         let ws = self.ws_ref();
+        let describe = |s: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface| {
+            if self.is_lock_surface(&s) {
+                return Some("lock".to_string());
+            }
+            self.layer_namespace(&s)
+                .map(|n| format!("layer:{n}"))
+                .or_else(|| {
+                    self.shell
+                        .windows
+                        .iter()
+                        .find(|w| crate::shell::window_surface(w).as_ref() == Some(&s))
+                        .and_then(Quilti::window_id)
+                        .map(|id| format!("window:{}", id.0))
+                })
+        };
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|f| f.surface())
+            .and_then(describe);
+        let pointer_focus = self
+            .seat
+            .get_pointer()
+            .and_then(|p| p.current_focus())
+            .and_then(|s| {
+                let mut root = s;
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                    root = parent;
+                }
+                describe(root)
+            });
         TreeInfo {
-            workspace: self.shell.desktop.active() + 1,
+            pointer_focus,
+            xdisplay: self.xwayland.display.map(|n| format!(":{n}")),
+            frames: self.frames,
+            output: self.shell.screens.active_output().map(String::from),
+            outputs: self
+                .shell
+                .screens
+                .iter()
+                .map(|(name, r, d)| OutputInfo {
+                    name: name.to_string(),
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    workspace: d.active() + 1,
+                })
+                .collect(),
+            locked: self.is_locked(),
+            keyboard_focus,
+            workspace: self.shell.screens.active_desktop().active() + 1,
             tiling: ws.tiling(),
             focused: ws.focused().map(|id| id.0),
             layout: ws.describe(),

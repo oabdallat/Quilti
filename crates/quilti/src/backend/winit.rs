@@ -1,7 +1,5 @@
 //! Nested backend: Quilti runs inside a window on the host desktop.
 
-use std::path::Path;
-
 use smithay::{
     backend::{
         renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
@@ -38,10 +36,9 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
             serial_number: "0".into(),
         },
     );
-    output.create_global::<Quilti>(&state.display_handle);
     output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
     output.set_preferred(mode);
-    state.space.map_output(&output, (0, 0));
+    state.add_output(&output);
     // KWin and other hosts grab Super shortcuts, so nested Quilti uses Alt.
     let nested_super = std::env::var("QUILTI_NESTED_MOD").is_ok_and(|m| m.eq_ignore_ascii_case("super"));
     state.bindings = crate::input::default_bindings(!nested_super);
@@ -94,15 +91,21 @@ impl Quilti {
         if let Err(err) = w.render(self) {
             tracing::warn!(?err, "winit render failed");
         }
-        w.backend.window().request_redraw();
+        self.frames += 1;
         let output = w.output.clone();
         self.backend = Some(Backend::Winit(w));
+        self.capture_rendered(&output);
         render::send_frames(self, &output);
         self.flush();
     }
 }
 
 impl Winit {
+    /// Asks the host for a redraw event (rendered on `WinitEvent::Redraw`).
+    pub fn request_redraw(&mut self) {
+        self.backend.window().request_redraw();
+    }
+
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         self.backend.renderer()
     }
@@ -127,7 +130,8 @@ impl Winit {
         Ok(())
     }
 
-    pub fn screenshot(&mut self, state: &Quilti, path: &Path) -> anyhow::Result<()> {
+    /// The window's content as upright RGBA8: (width, height, pixels).
+    pub fn capture(&mut self, state: &Quilti) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let size = self.backend.window_size();
         let (renderer, mut fb) = self.backend.bind().map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
         // Render a full frame (age 0) so the readback is complete.
@@ -145,6 +149,6 @@ impl Winit {
         let row = size.w as usize * 4;
         let rows: Vec<Vec<u8>> = rgba.chunks_exact(row).rev().map(<[u8]>::to_vec).collect();
         rgba = rows.concat();
-        render::write_png(path, size.w as u32, size.h as u32, &rgba)
+        Ok((size.w as u32, size.h as u32, rgba))
     }
 }

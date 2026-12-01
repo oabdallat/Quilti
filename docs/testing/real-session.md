@@ -43,3 +43,21 @@ sudo ./resources/install.sh        # or first: ./resources/install.sh --dry-run
 
 Please send me the output of `journalctl --user -t quilti -b --no-pager | tail -50`
 for any check that fails.
+
+## 3. Daily-driver checks (phase 5)
+
+Install first: `sudo dnf install waybar fuzzel swaylock grim wl-clipboard xorg-x11-server-Xwayland xdg-desktop-portal-wlr`
+
+- [ ] **Bar**: `waybar &` shows a bar; tiles start below it; a fullscreen video (F in mpv) covers it
+- [ ] **Launcher**: `fuzzel` opens, takes the keyboard, Escape gives it back to the window
+- [ ] **Lock**: `swaylock` locks; typing your password unlocks; while locked Super+Q does nothing
+- [ ] **Screenshot**: `grim ~/shot.png` saves the screen the right way up (not mirrored)
+- [ ] **Screen sharing**: share your screen in Firefox/Chromium (meet.jit.si works) via the portal
+- [ ] **Clipboard**: copy in Konsole, paste in Firefox and back; `wl-paste` prints it
+- [ ] **X11 app**: `xeyes`/Steam/an X11 game opens tiled, takes keyboard input, copy/paste works
+- [ ] **Second monitor**: plug it in → it lights up right of the laptop with its own workspaces;
+      Super+Right at the edge moves focus there; unplug → its windows join the laptop's same workspace;
+      plug back → they return
+- [ ] **Scale**: `[[output]] name = "eDP-1" scale = 1.5` + reload: apps and title bars are sharp
+- [ ] **Idle**: `top` shows quilti near 0% CPU while nothing moves
+

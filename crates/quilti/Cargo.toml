@@ -38,7 +38,7 @@ toml.workspace = true
 
 [dependencies.smithay]
 workspace = true
-features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl", "renderer_pixman"]
+features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl", "renderer_pixman", "xwayland"]
 
 [dependencies.smithay-drm-extras]
 git = "https://github.com/Smithay/smithay.git"
