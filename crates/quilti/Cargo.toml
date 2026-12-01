@@ -1,0 +1,26 @@
+[package]
+name = "quilti"
+description = "A Pop!_OS-style auto-tiling Wayland compositor"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+# Synthetic input injection over IPC; enabled only for integration tests.
+test-hooks = []
+
+[dependencies]
+quilti-layout.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+png.workspace = true
+
+[dependencies.smithay]
+workspace = true
+features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl", "renderer_pixman"]
+
+[dev-dependencies]
+tempfile.workspace = true

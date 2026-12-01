@@ -1,0 +1,6 @@
+[package]
+name = "quilti-layout"
+description = "Pure tiling layout model for Quilti"
+edition.workspace = true
+license.workspace = true
+version.workspace = true

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/quilti", "crates/quilti-layout", "crates/quilti-testclient"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+repository = "https://github.com/oabdallat/Quilti"
+
+[workspace.dependencies]
+quilti-layout = { path = "crates/quilti-layout" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+png = "0.18"
+tempfile = "3"
+
+[workspace.dependencies.smithay]
+git = "https://github.com/Smithay/smithay.git"
+rev = "57e69728632a5bff49a1f278d5fc1559e847e57e"
+default-features = false
+
+[profile.dev.package."*"]
+opt-level = 2
