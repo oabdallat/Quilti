@@ -47,7 +47,8 @@ pub struct Quilti {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub shm_state: ShmState,
-    pub output_manager_state: OutputManagerState,
+    /// Kept alive so the xdg-output global stays advertised.
+    pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Quilti>,
     pub data_device_state: DataDeviceState,
 
@@ -99,7 +100,7 @@ impl Quilti {
             compositor_state,
             xdg_shell_state,
             shm_state,
-            output_manager_state,
+            _output_manager_state: output_manager_state,
             seat_state,
             data_device_state,
             seat,

@@ -942,7 +942,6 @@ dependencies = [
  "anyhow",
  "calloop",
  "png",
- "quilti-layout",
  "serde",
  "serde_json",
  "smithay",

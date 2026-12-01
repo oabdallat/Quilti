@@ -11,8 +11,8 @@ use std::path::Path;
 use crate::state::Quilti;
 
 pub enum Backend {
-    Headless(headless::Headless),
-    Winit(winit::Winit),
+    Headless(Box<headless::Headless>),
+    Winit(Box<winit::Winit>),
 }
 
 impl Quilti {

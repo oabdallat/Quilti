@@ -43,11 +43,11 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
     state.space.map_output(&output, (0, 0));
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
-    state.backend = Some(Backend::Winit(Winit {
+    state.backend = Some(Backend::Winit(Box::new(Winit {
         backend,
         output,
         damage_tracker,
-    }));
+    })));
 
     state
         .loop_handle

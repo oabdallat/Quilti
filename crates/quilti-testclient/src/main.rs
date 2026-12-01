@@ -154,8 +154,8 @@ impl App {
             return;
         };
         let px = (0xff00_0000 | self.args.color).to_le_bytes();
-        for chunk in canvas.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&px);
+        for chunk in canvas.as_chunks_mut::<4>().0 {
+            *chunk = px;
         }
         let surface = self.window.wl_surface();
         surface.damage_buffer(0, 0, w as i32, h as i32);

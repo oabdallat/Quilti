@@ -59,21 +59,18 @@ impl Quilti {
                     .and_then(|d| d.lock().ok().map(|d| d.initial_configure_sent))
                     .unwrap_or(true)
             });
-            if !initial_sent {
-                if let Some(t) = window.toplevel() {
-                    t.send_configure();
-                }
+            if !initial_sent && let Some(t) = window.toplevel() {
+                t.send_configure();
             }
             self.map_if_ready(&window);
         }
 
         self.popups.commit(surface);
-        if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface) {
-            if !xdg.is_initial_configure_sent() {
-                if let Err(err) = xdg.send_configure() {
-                    tracing::warn!(?err, "initial popup configure failed");
-                }
-            }
+        if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface)
+            && !xdg.is_initial_configure_sent()
+            && let Err(err) = xdg.send_configure()
+        {
+            tracing::warn!(?err, "initial popup configure failed");
         }
     }
 

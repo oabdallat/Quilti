@@ -20,7 +20,6 @@ use crate::{
 /// Something the compositor does in response to a key binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Spawn(String),
     Terminal,
     Quit,
 }
@@ -60,14 +59,12 @@ impl Quilti {
                     SERIAL_COUNTER.next_serial(),
                     event.time(),
                     |state, mods, handle| {
-                        if pressed {
-                            if let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() {
-                                let mods = Mods::from(mods);
-                                if let Some((_, action)) =
-                                    state.bindings.iter().find(|(b, _)| b.matches(mods, sym))
-                                {
-                                    return FilterResult::Intercept(action.clone());
-                                }
+                        if pressed && let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() {
+                            let mods = Mods::from(mods);
+                            if let Some((_, action)) =
+                                state.bindings.iter().find(|(b, _)| b.matches(mods, sym))
+                            {
+                                return FilterResult::Intercept(action.clone());
                             }
                         }
                         FilterResult::Forward
@@ -184,7 +181,6 @@ impl Quilti {
     pub fn do_action(&mut self, action: Action) {
         tracing::debug!(?action, "action");
         match action {
-            Action::Spawn(cmd) => crate::spawn(&cmd),
             Action::Terminal => crate::spawn(&terminal_command()),
             Action::Quit => self.loop_signal.stop(),
         }
