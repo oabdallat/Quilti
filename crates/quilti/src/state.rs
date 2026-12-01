@@ -63,6 +63,8 @@ pub struct Quilti {
     pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
     /// Resize/swap keyboard mode.
     pub mode: crate::input::KeyMode,
+    /// Key presses we intercepted (their releases are swallowed too).
+    pub keys: crate::input::KeyTracker,
     /// Where a dragged tile would land, drawn as a translucent preview.
     pub drop_preview: Option<quilti_layout::Rect>,
     /// Draw the accent border around the focused window.
@@ -124,6 +126,7 @@ impl Quilti {
             shell: Default::default(),
             bindings: crate::input::default_bindings(false),
             mode: Default::default(),
+            keys: Default::default(),
             drop_preview: None,
             active_hint: true,
             nested: false,

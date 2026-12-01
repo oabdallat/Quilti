@@ -19,6 +19,28 @@ use crate::{
     state::Quilti,
 };
 
+/// Remembers which key presses the compositor intercepted, so exactly those
+/// releases are swallowed and every other release reaches the client.
+#[derive(Debug, Default)]
+pub struct KeyTracker {
+    intercepted: std::collections::HashSet<u32>,
+}
+
+impl KeyTracker {
+    pub fn press(&mut self, code: u32, intercepted: bool) {
+        if intercepted {
+            self.intercepted.insert(code);
+        } else {
+            self.intercepted.remove(&code);
+        }
+    }
+
+    /// True if this release belongs to an intercepted press.
+    pub fn release(&mut self, code: u32) -> bool {
+        self.intercepted.remove(&code)
+    }
+}
+
 /// Which part of our decorations was hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecorHit {
@@ -218,10 +240,22 @@ impl Quilti {
                     SERIAL_COUNTER.next_serial(),
                     event.time(),
                     |state, mods, handle| {
+                        let code = handle.raw_code().raw();
+                        if !pressed {
+                            // Swallow a release only if we swallowed its press, so
+                            // clients never see a modifier stuck down.
+                            return match state.keys.release(code) {
+                                true => FilterResult::Intercept(KeyCmd::Swallow),
+                                false => FilterResult::Forward,
+                            };
+                        }
                         let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() else {
+                            state.keys.press(code, false);
                             return FilterResult::Forward;
                         };
-                        match state.classify_key(Mods::from(mods), sym, pressed) {
+                        let cmd = state.classify_key(Mods::from(mods), sym, pressed);
+                        state.keys.press(code, cmd.is_some());
+                        match cmd {
                             Some(cmd) => FilterResult::Intercept(cmd),
                             None => FilterResult::Forward,
                         }
@@ -311,10 +345,10 @@ impl Quilti {
             .iter()
             .find(|(b, _)| b.matches(mods, sym))
             .map(|(_, a)| a.clone());
+        if !pressed {
+            return None;
+        }
         if self.mode != KeyMode::Normal {
-            if !pressed {
-                return Some(KeyCmd::Swallow);
-            }
             let name = smithay::input::keyboard::xkb::keysym_get_name(sym).to_ascii_lowercase();
             let dir = match name.as_str() {
                 "left" | "h" => Some(Direction::Left),
@@ -329,9 +363,6 @@ impl Quilti {
                 ("escape", ..) => KeyCmd::ModeCancel,
                 _ => KeyCmd::Swallow,
             });
-        }
-        if !pressed {
-            return None;
         }
         binding.map(KeyCmd::Action)
     }
@@ -442,7 +473,19 @@ impl Quilti {
             }
             None => {}
         }
-        if let Some(b) = self.ws_ref().boundary_at(p).filter(|_| button == BTN_LEFT) {
+        // Gaps are only grabbable where no window (fullscreen, maximized, floating) covers them.
+        let covered = self.ws_ref().placements().iter().any(|pl| {
+            pl.layer != quilti_layout::Layer::Hidden
+                && p.0 >= pl.rect.x
+                && p.0 < pl.rect.right()
+                && p.1 >= pl.rect.y
+                && p.1 < pl.rect.bottom()
+        });
+        if let Some(b) = self
+            .ws_ref()
+            .boundary_at(p)
+            .filter(|_| button == BTN_LEFT && !covered)
+        {
             return Some(GrabKind::Boundary(b));
         }
         let window = self
@@ -638,5 +681,17 @@ mod tests {
         );
         assert_eq!(lookup(&b, SUPER, "Left"), None);
         assert_eq!(lookup(&b, ALT, "F4"), Some(Action::Close));
+    }
+
+    #[test]
+    fn only_intercepted_presses_have_their_release_swallowed() {
+        let mut t = KeyTracker::default();
+        // Super pressed before a mode starts reaches the client...
+        t.press(133, false);
+        // ...then a key pressed inside the mode is intercepted.
+        t.press(113, true);
+        assert!(t.release(113), "release of an intercepted press is swallowed");
+        assert!(!t.release(133), "Super's release must reach the client");
+        assert!(!t.release(999), "unknown keys go to the client");
     }
 }

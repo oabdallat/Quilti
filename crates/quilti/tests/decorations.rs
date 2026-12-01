@@ -64,3 +64,26 @@ fn tab_bar_drawn_for_stack() {
     assert_ne!(bar, GREEN);
     assert_ne!(bar, [28, 28, 33, 255], "tab bar is drawn");
 }
+
+#[test]
+fn ssd_dialog_frame_wraps_its_content() {
+    let mut s = Session::start();
+    s.client(&["--app-id", "main"]);
+    s.wait_settled(1);
+    s.client(&["--app-id", "dlg", "--ssd", "--min", "300,200", "--max", "300,200"]);
+    let w = s.wait_for(T, |w| {
+        w.iter()
+            .any(|x| x["app_id"] == "dlg" && x["w"] == 300 && x["h"] == 200)
+    });
+    let d = w.iter().find(|x| x["app_id"] == "dlg").unwrap();
+    // Frame 300x228 (28 px title bar) centred on 1280x720: top at 246, content at 274.
+    assert_eq!((d["x"].as_i64(), d["y"].as_i64()), (Some(490), Some(274)));
+    let p = s.tree()["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["layer"] == "floating")
+        .cloned()
+        .unwrap();
+    assert_eq!((p["y"].as_i64(), p["h"].as_i64()), (Some(246), Some(228)));
+}

@@ -2,6 +2,26 @@
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 
+/// Longest title we lay out; anything beyond is cut.
+const MAX_CHARS: usize = 256;
+
+/// How many leading glyphs fit in `max` px: all of them, or as many as fit
+/// together with a trailing ellipsis.
+pub fn fit_count(advances: &[f32], ellipsis: f32, max: f32) -> usize {
+    let total: f32 = advances.iter().sum();
+    if total <= max {
+        return advances.len();
+    }
+    let mut x = 0.0;
+    for (i, a) in advances.iter().enumerate() {
+        if x + a + ellipsis > max {
+            return i;
+        }
+        x += a;
+    }
+    advances.len()
+}
+
 /// A loaded UI font. Without one, decorations are drawn without text.
 pub struct TextRenderer {
     font: Option<FontVec>,
@@ -33,24 +53,16 @@ impl TextRenderer {
             return None;
         }
         let scaled = font.as_scaled(PxScale::from(px));
-        let width = |s: &str| -> f32 {
-            let mut x = 0.0;
-            let mut prev = None;
-            for c in s.chars() {
-                let g = scaled.glyph_id(c);
-                if let Some(p) = prev {
-                    x += scaled.kern(p, g);
-                }
-                x += scaled.h_advance(g);
-                prev = Some(g);
-            }
-            x
-        };
-        let mut shown: String = text.to_string();
-        if width(&shown) > w as f32 {
-            while !shown.is_empty() && width(&format!("{shown}…")) > w as f32 {
-                shown.pop();
-            }
+        // Titles are client-controlled: cap them, then measure each glyph once.
+        let chars: Vec<char> = text.chars().take(MAX_CHARS).collect();
+        let advances: Vec<f32> = chars
+            .iter()
+            .map(|c| scaled.h_advance(scaled.glyph_id(*c)))
+            .collect();
+        let ellipsis = scaled.h_advance(scaled.glyph_id('…'));
+        let n = fit_count(&advances, ellipsis, w as f32);
+        let mut shown: String = chars[..n].iter().collect();
+        if n < chars.len() || text.chars().nth(MAX_CHARS).is_some() {
             shown.push('…');
         }
         let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -86,5 +98,31 @@ impl TextRenderer {
             });
         }
         Some(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_by_cumulative_advance() {
+        let adv = [10.0, 10.0, 10.0, 10.0];
+        assert_eq!(fit_count(&adv, 5.0, 100.0), 4, "everything fits");
+        assert_eq!(fit_count(&adv, 5.0, 30.0), 2, "two glyphs plus the ellipsis");
+        assert_eq!(fit_count(&adv, 5.0, 4.0), 0);
+    }
+
+    #[test]
+    fn huge_titles_are_cheap() {
+        let r = TextRenderer::load();
+        let title = "x".repeat(100_000);
+        let start = std::time::Instant::now();
+        let _ = r.render(&title, 14.0, [255, 255, 255], 600, 28);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -177,7 +177,13 @@ impl Quilti {
         Self::join(self.ws(), id, state);
         if self.ws_ref().is_floating(id) && state.float {
             let size = window.geometry().size;
-            self.ws().center_floating(id, (size.w, size.h));
+            // The frame includes our title bar above the content.
+            let bar = if self.shell.ssd.contains(&id) {
+                quilti_layout::TAB_BAR_HEIGHT
+            } else {
+                0
+            };
+            self.ws().center_floating(id, (size.w, size.h + bar));
         }
         self.apply_layout();
     }

@@ -126,3 +126,27 @@ fn popup_parent_closes() {
     s.wait_for(T, |w| w.is_empty());
     assert!(s.is_alive());
 }
+
+#[test]
+fn drag_released_in_gap_restores() {
+    let mut s = Session::start();
+    open_ssd(&mut s, 3);
+    s.drag((300, 14), (640, 300));
+    assert_eq!(layout(&s), "Row[1,Col[2,3]]");
+}
+
+#[test]
+fn click_on_fullscreen_window_over_a_gap_is_not_a_resize() {
+    let mut s = Session::start();
+    s.client(&["--app-id", "a"]);
+    s.wait_settled(1);
+    s.client(&["--app-id", "b"]);
+    s.wait_settled(2);
+    s.action("fullscreen");
+    s.wait_settled(2);
+    s.drag((640, 300), (404, 300));
+    s.action("fullscreen");
+    let w = s.wait_settled(2);
+    let a = w.iter().find(|x| x["app_id"] == "a").unwrap();
+    assert_eq!(a["w"], 636, "the hidden gap did not move");
+}

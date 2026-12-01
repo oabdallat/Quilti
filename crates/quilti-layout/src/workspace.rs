@@ -548,7 +548,9 @@ impl Workspace {
             .into_iter()
             .find(|t| inside(t.rect));
         let Some(tile) = tile else {
-            return Some(DropTarget {
+            // In a gap: only an otherwise empty workspace takes the window at its root.
+            let others = self.tree.windows().into_iter().any(|w| w != dragged);
+            return (!others).then_some(DropTarget {
                 kind: DropKind::Root,
                 preview: self.area,
             });
@@ -1202,5 +1204,16 @@ mod tests {
         ws.drop_window(w(1), DropKind::Root);
         assert_eq!(place(&ws, 1).layer, Layer::Floating);
         ws.check().unwrap();
+    }
+
+    #[test]
+    fn drop_in_a_gap_does_nothing() {
+        let ws = three();
+        assert_eq!(
+            ws.drop_target(w(1), (640, 100)),
+            None,
+            "the gap between 1 and the column"
+        );
+        assert_eq!(ws.drop_target(w(2), (900, 360)), None, "the gap between 2 and 3");
     }
 }
