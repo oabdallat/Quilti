@@ -186,6 +186,20 @@ impl Session {
         assert_eq!(reply, serde_json::json!("ok"), "action {name}");
     }
 
+    /// Synthetic input (needs the `test-hooks` feature).
+    pub fn input(&self, events: Value) {
+        let reply = self.ipc(serde_json::json!({"cmd": "test_input", "events": events}));
+        assert_eq!(reply, serde_json::json!("ok"), "test_input {events}");
+    }
+
+    /// Presses and releases a key, e.g. `key("Left", &[])` or `key("x", &["super"])`.
+    pub fn key(&self, keysym: &str, mods: &[&str]) {
+        self.input(serde_json::json!([
+            {"key": {"keysym": keysym, "pressed": true, "mods": mods}},
+            {"key": {"keysym": keysym, "pressed": false, "mods": mods}},
+        ]));
+    }
+
     pub fn tree(&self) -> Value {
         self.ipc(serde_json::json!({"cmd": "get_tree"}))["tree"].clone()
     }

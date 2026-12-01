@@ -32,6 +32,45 @@ pub enum Action {
     Maximize,
     Fullscreen,
     Close,
+    /// Switch to workspace (0-based).
+    Workspace(usize),
+    MoveToWorkspace(usize),
+    LastWorkspace,
+    MoveToLastWorkspace,
+    NextWorkspace,
+    PrevWorkspace,
+    MoveToNextWorkspace,
+    MoveToPrevWorkspace,
+    ToggleStacking,
+    SwapMode,
+    /// Keyboard resize mode; `grow` (Super+R) or shrink (Super+Shift+R).
+    ResizeMode {
+        grow: bool,
+    },
+}
+
+/// Keyboard modes entered with Super+R / Super+X.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyMode {
+    #[default]
+    Normal,
+    Resize {
+        grow: bool,
+    },
+    Swap {
+        source: quilti_layout::WindowId,
+    },
+}
+
+/// What a key press does once the keyboard handler has returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCmd {
+    Action(Action),
+    ModeDir(Direction),
+    ModeConfirm,
+    ModeCancel,
+    /// Swallowed (a mode is active), nothing else to do.
+    Swallow,
 }
 
 impl Action {
@@ -53,8 +92,28 @@ impl Action {
             "maximize" => Action::Maximize,
             "fullscreen" => Action::Fullscreen,
             "close" => Action::Close,
+            "last_workspace" => Action::LastWorkspace,
+            "move_to_last_workspace" => Action::MoveToLastWorkspace,
+            "next_workspace" => Action::NextWorkspace,
+            "prev_workspace" => Action::PrevWorkspace,
+            "move_to_next_workspace" => Action::MoveToNextWorkspace,
+            "move_to_prev_workspace" => Action::MoveToPrevWorkspace,
+            "toggle_stacking" => Action::ToggleStacking,
+            "swap_mode" => Action::SwapMode,
+            "resize_mode" => Action::ResizeMode { grow: true },
+            "resize_mode_inward" => Action::ResizeMode { grow: false },
             other => {
-                if let Some(d) = other.strip_prefix("focus_") {
+                let ws_num = |n: &str| {
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=9).contains(n))
+                        .map(|n| n - 1)
+                };
+                if let Some(n) = other.strip_prefix("move_to_workspace_") {
+                    Action::MoveToWorkspace(ws_num(n)?)
+                } else if let Some(n) = other.strip_prefix("workspace_") {
+                    Action::Workspace(ws_num(n)?)
+                } else if let Some(d) = other.strip_prefix("focus_") {
                     Action::Focus(dir(d)?)
                 } else {
                     Action::Move(dir(other.strip_prefix("move_")?)?)
@@ -66,6 +125,9 @@ impl Action {
 
 /// COSMIC's default bindings. Nested inside another desktop the host grabs
 /// Super combinations, so `nested` swaps Super for Alt.
+/// Keyboard resize step, in logical px.
+pub const RESIZE_STEP: i32 = 32;
+
 pub fn default_bindings(nested: bool) -> Vec<(Binding, Action)> {
     use Direction::*;
     let mut table: Vec<(String, Action)> = vec![
@@ -77,7 +139,25 @@ pub fn default_bindings(nested: bool) -> Vec<(Binding, Action)> {
         ("Super+M".into(), Action::Maximize),
         ("Super+F11".into(), Action::Fullscreen),
         ("Super+Q".into(), Action::Close),
+        ("Super+S".into(), Action::ToggleStacking),
+        ("Super+X".into(), Action::SwapMode),
+        ("Super+R".into(), Action::ResizeMode { grow: true }),
+        ("Super+Shift+R".into(), Action::ResizeMode { grow: false }),
+        ("Super+0".into(), Action::LastWorkspace),
+        ("Super+Shift+0".into(), Action::MoveToLastWorkspace),
     ];
+    for n in 1..=9 {
+        table.push((format!("Super+{n}"), Action::Workspace(n - 1)));
+        table.push((format!("Super+Shift+{n}"), Action::MoveToWorkspace(n - 1)));
+    }
+    for key in ["Left", "Up", "H", "K"] {
+        table.push((format!("Super+Ctrl+{key}"), Action::PrevWorkspace));
+        table.push((format!("Super+Shift+Ctrl+{key}"), Action::MoveToPrevWorkspace));
+    }
+    for key in ["Right", "Down", "L", "J"] {
+        table.push((format!("Super+Ctrl+{key}"), Action::NextWorkspace));
+        table.push((format!("Super+Shift+Ctrl+{key}"), Action::MoveToNextWorkspace));
+    }
     for (keys, d) in [("Left", Left), ("Right", Right), ("Up", Up), ("Down", Down)] {
         table.push((format!("Super+{keys}"), Action::Focus(d)));
         table.push((format!("Super+Shift+{keys}"), Action::Move(d)));
@@ -118,26 +198,24 @@ impl Quilti {
                 let Some(keyboard) = self.seat.get_keyboard() else {
                     return;
                 };
-                let action = keyboard.input::<Action, _>(
+                let cmd = keyboard.input::<KeyCmd, _>(
                     self,
                     event.key_code(),
                     event.state(),
                     SERIAL_COUNTER.next_serial(),
                     event.time(),
                     |state, mods, handle| {
-                        if pressed && let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() {
-                            let mods = Mods::from(mods);
-                            if let Some((_, action)) =
-                                state.bindings.iter().find(|(b, _)| b.matches(mods, sym))
-                            {
-                                return FilterResult::Intercept(action.clone());
-                            }
+                        let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() else {
+                            return FilterResult::Forward;
+                        };
+                        match state.classify_key(Mods::from(mods), sym, pressed) {
+                            Some(cmd) => FilterResult::Intercept(cmd),
+                            None => FilterResult::Forward,
                         }
-                        FilterResult::Forward
                     },
                 );
-                if let Some(action) = action {
-                    self.do_action(action);
+                if let Some(cmd) = cmd {
+                    self.run_key(cmd);
                 }
             }
             InputEvent::PointerMotion { event } => {
@@ -244,9 +322,74 @@ impl Quilti {
         }
     }
 
+    /// Decides what a key does. `None` means: give it to the focused client.
+    pub fn classify_key(
+        &self,
+        mods: Mods,
+        sym: smithay::input::keyboard::Keysym,
+        pressed: bool,
+    ) -> Option<KeyCmd> {
+        let binding = self
+            .bindings
+            .iter()
+            .find(|(b, _)| b.matches(mods, sym))
+            .map(|(_, a)| a.clone());
+        if self.mode != KeyMode::Normal {
+            if !pressed {
+                return Some(KeyCmd::Swallow);
+            }
+            let name = smithay::input::keyboard::xkb::keysym_get_name(sym).to_ascii_lowercase();
+            let dir = match name.as_str() {
+                "left" | "h" => Some(Direction::Left),
+                "right" | "l" => Some(Direction::Right),
+                "up" | "k" => Some(Direction::Up),
+                "down" | "j" => Some(Direction::Down),
+                _ => None,
+            };
+            return Some(match (name.as_str(), dir, binding) {
+                (_, Some(d), _) => KeyCmd::ModeDir(d),
+                ("return" | "kp_enter", ..) | (_, _, Some(Action::SwapMode)) => KeyCmd::ModeConfirm,
+                ("escape", ..) => KeyCmd::ModeCancel,
+                _ => KeyCmd::Swallow,
+            });
+        }
+        if !pressed {
+            return None;
+        }
+        binding.map(KeyCmd::Action)
+    }
+
+    pub fn run_key(&mut self, cmd: KeyCmd) {
+        match (cmd, self.mode) {
+            (KeyCmd::Action(a), _) => self.do_action(a),
+            (KeyCmd::ModeDir(d), KeyMode::Resize { grow }) => {
+                self.ws()
+                    .resize_focused(d, if grow { RESIZE_STEP } else { -RESIZE_STEP });
+            }
+            (KeyCmd::ModeDir(d), KeyMode::Swap { .. }) => {
+                self.ws().focus_dir(d);
+            }
+            (KeyCmd::ModeConfirm, KeyMode::Swap { source }) => {
+                if let Some(target) = self.ws_ref().focused() {
+                    self.ws().swap(source, target);
+                    self.ws().focus(source);
+                }
+                self.mode = KeyMode::Normal;
+            }
+            (KeyCmd::ModeCancel, KeyMode::Swap { source }) => {
+                self.ws().focus(source);
+                self.mode = KeyMode::Normal;
+            }
+            (KeyCmd::ModeConfirm | KeyCmd::ModeCancel, _) => self.mode = KeyMode::Normal,
+            _ => {}
+        }
+        self.apply_layout();
+    }
+
     pub fn do_action(&mut self, action: Action) {
         tracing::debug!(?action, "action");
-        let ws = &mut self.shell.workspace;
+        let desktop = &mut self.shell.desktop;
+        let ws = desktop.current();
         match action {
             Action::Terminal => crate::spawn(&terminal_command()),
             Action::Quit => self.loop_signal.stop(),
@@ -261,11 +404,34 @@ impl Quilti {
             Action::ToggleTiling => ws.toggle_tiling(),
             Action::Maximize => ws.toggle_maximize(),
             Action::Fullscreen => ws.toggle_fullscreen(),
+            Action::ToggleStacking => ws.toggle_stack(),
             Action::Close => {
                 if let Some(t) = self.focused_window().and_then(|w| w.toplevel().cloned()) {
                     t.send_close();
                 }
             }
+            Action::Workspace(i) => desktop.switch_to(i),
+            Action::LastWorkspace => desktop.switch_last(),
+            Action::NextWorkspace => desktop.switch_next(),
+            Action::PrevWorkspace => desktop.switch_prev(),
+            Action::MoveToWorkspace(i) => {
+                desktop.move_focused_to(i);
+            }
+            Action::MoveToLastWorkspace => {
+                desktop.move_focused_last();
+            }
+            Action::MoveToNextWorkspace => {
+                desktop.move_focused_next();
+            }
+            Action::MoveToPrevWorkspace => {
+                desktop.move_focused_prev();
+            }
+            Action::SwapMode => {
+                if let Some(source) = ws.focused() {
+                    self.mode = KeyMode::Swap { source };
+                }
+            }
+            Action::ResizeMode { grow } => self.mode = KeyMode::Resize { grow },
         }
         self.apply_layout();
     }

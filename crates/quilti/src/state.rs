@@ -61,6 +61,8 @@ pub struct Quilti {
     pub shell: crate::shell::Shell,
     /// Compositor key bindings, checked before keys reach clients.
     pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
+    /// Resize/swap keyboard mode.
+    pub mode: crate::input::KeyMode,
 }
 
 impl Quilti {
@@ -106,6 +108,7 @@ impl Quilti {
             backend: None,
             shell: Default::default(),
             bindings: crate::input::default_bindings(false),
+            mode: Default::default(),
         })
     }
 

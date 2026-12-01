@@ -37,6 +37,10 @@ impl Desktop {
         &self.workspaces[i.min(WORKSPACES - 1)]
     }
 
+    pub fn workspace_mut(&mut self, i: usize) -> &mut Workspace {
+        &mut self.workspaces[i.min(WORKSPACES - 1)]
+    }
+
     pub fn current(&mut self) -> &mut Workspace {
         &mut self.workspaces[self.active]
     }

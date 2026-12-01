@@ -25,8 +25,17 @@ use crate::state::Quilti;
 pub enum Request {
     GetWindows,
     GetTree,
-    Action { action: String },
-    Screenshot { path: PathBuf },
+    Action {
+        action: String,
+    },
+    /// Synthetic input for tests (only with the `test-hooks` feature).
+    #[cfg(feature = "test-hooks")]
+    TestInput {
+        events: Vec<TestEvent>,
+    },
+    Screenshot {
+        path: PathBuf,
+    },
     Quit,
 }
 
@@ -54,6 +63,8 @@ pub struct WindowInfo {
 /// The layout as the workspace sees it (for tests and debugging).
 #[derive(Debug, Clone, Serialize)]
 pub struct TreeInfo {
+    /// 1-based workspace number.
+    pub workspace: usize,
     pub tiling: bool,
     pub focused: Option<u64>,
     /// Text form of the split tree, e.g. `Row[1,Col[2,3]]`.
@@ -69,6 +80,18 @@ pub struct PlacementInfo {
     pub w: i32,
     pub h: i32,
     pub layer: &'static str,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestEvent {
+    Key {
+        keysym: String,
+        pressed: bool,
+        #[serde(default)]
+        mods: Vec<String>,
+    },
 }
 
 pub fn parse_request(line: &str) -> Result<Request, String> {
@@ -164,6 +187,35 @@ impl Quilti {
                     message: format!("{e:#}"),
                 },
             },
+            #[cfg(feature = "test-hooks")]
+            Request::TestInput { events } => {
+                for e in events {
+                    match e {
+                        TestEvent::Key {
+                            keysym,
+                            pressed,
+                            mods,
+                        } => {
+                            use smithay::input::keyboard::xkb;
+                            let sym = xkb::keysym_from_name(&keysym, xkb::KEYSYM_CASE_INSENSITIVE);
+                            let mut m = crate::bindings::Mods::default();
+                            for name in mods {
+                                match name.to_ascii_lowercase().as_str() {
+                                    "super" => m.logo = true,
+                                    "shift" => m.shift = true,
+                                    "ctrl" => m.ctrl = true,
+                                    "alt" => m.alt = true,
+                                    _ => {}
+                                }
+                            }
+                            if let Some(cmd) = self.classify_key(m, sym, pressed) {
+                                self.run_key(cmd);
+                            }
+                        }
+                    }
+                }
+                Reply::Ok
+            }
             Request::Quit => {
                 self.loop_signal.stop();
                 Reply::Ok
@@ -173,8 +225,9 @@ impl Quilti {
 
     pub fn tree_info(&self) -> TreeInfo {
         use quilti_layout::Layer;
-        let ws = &self.shell.workspace;
+        let ws = self.ws_ref();
         TreeInfo {
+            workspace: self.shell.desktop.active() + 1,
             tiling: ws.tiling(),
             focused: ws.focused().map(|id| id.0),
             layout: ws.describe(),
