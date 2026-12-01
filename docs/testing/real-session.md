@@ -26,6 +26,7 @@ sudo ./resources/install.sh        # or first: ./resources/install.sh --dry-run
    - [ ] Super+arrows move focus, Super+Shift+arrows move windows, Super+Y toggles tiling
    - [ ] drag a title bar onto another window: a blue preview, then it swaps
    - [ ] **Ctrl+Alt+F1** goes back to KDE; **Ctrl+Alt+F3** returns to Quilti and it still works
+   - [ ] After coming back from F1, type in the terminal: no key acts as if Ctrl or Alt were still held
    - [ ] **Super+Alt+Escape** quits back to the TTY prompt
 4. If it fails to start, the reason is printed in the terminal and in
    `journalctl --user -t quilti -b`.
