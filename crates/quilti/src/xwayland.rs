@@ -59,6 +59,9 @@ impl Quilti {
         if std::env::var_os("QUILTI_NO_XWAYLAND").is_some() {
             return;
         }
+        // systemd-tmpfiles creates the X socket directory on desktops; minimal
+        // systems (containers) may lack it, and XWayland can't listen without it.
+        ensure_x11_socket_dir();
         let spawned = XWayland::spawn(
             &self.display_handle,
             None,
@@ -143,6 +146,22 @@ impl Quilti {
             }
             self.apply_layout();
         }
+    }
+}
+
+/// `/tmp/.X11-unix`, world-writable and sticky like the X server makes it.
+fn ensure_x11_socket_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::Path::new("/tmp/.X11-unix");
+    if dir.is_dir() {
+        return;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+            tracing::info!("created /tmp/.X11-unix");
+        }
+        Err(err) => tracing::warn!(?err, "can't create /tmp/.X11-unix; X11 apps won't work"),
     }
 }
 
