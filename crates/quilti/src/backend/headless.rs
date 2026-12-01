@@ -1,6 +1,6 @@
 //! Headless backend: one virtual output rendered with Pixman into memory.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use smithay::{
     backend::{
@@ -108,13 +108,14 @@ impl Headless {
         Ok(())
     }
 
-    pub fn screenshot(&mut self, state: &Quilti, path: &Path) -> anyhow::Result<()> {
+    /// The output as upright RGBA8: (width, height, pixels).
+    pub fn capture(&mut self, state: &Quilti) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         self.render(state)?;
         let fb = self
             .renderer
             .bind(&mut self.image)
             .map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
         let rgba = render::read_rgba(&mut self.renderer, &fb, Rectangle::from_size(self.size.into()))?;
-        render::write_png(path, self.size.0 as u32, self.size.1 as u32, &rgba)
+        Ok((self.size.0 as u32, self.size.1 as u32, rgba))
     }
 }

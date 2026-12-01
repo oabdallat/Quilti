@@ -544,6 +544,42 @@ fn cursor_elements(
     }
 }
 
+impl Udev {
+    /// Renders `output` into an offscreen texture and reads it back as RGBA8
+    /// (screenshots and screen capture). Not verified on hardware yet.
+    pub fn capture(&mut self, state: &Quilti, output: &Output) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        use smithay::backend::renderer::{Bind, Offscreen, damage::OutputDamageTracker, gles::GlesTexture};
+        let mode = output
+            .current_mode()
+            .ok_or_else(|| anyhow::anyhow!("output has no mode"))?;
+        let size = mode.size;
+        let mut texture: GlesTexture = self
+            .renderer
+            .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
+            .map_err(|e| anyhow::anyhow!("offscreen buffer: {e:?}"))?;
+        let mut tracker = OutputDamageTracker::from_output(output);
+        let mut fb = self
+            .renderer
+            .bind(&mut texture)
+            .map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
+        render::render_output(
+            state,
+            &mut self.decor,
+            output,
+            &mut self.renderer,
+            &mut fb,
+            &mut tracker,
+            0,
+        )?;
+        let rgba = render::read_rgba(
+            &mut self.renderer,
+            &fb,
+            smithay::utils::Rectangle::from_size(size),
+        )?;
+        Ok((size.w as u32, size.h as u32, rgba))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

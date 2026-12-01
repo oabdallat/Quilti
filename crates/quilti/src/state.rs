@@ -88,6 +88,8 @@ pub struct Quilti {
     pub session_lock_state: smithay::wayland::session_lock::SessionLockManagerState,
     /// Screen lock: while locked only the locker is drawn and gets input.
     pub lock: crate::handlers::session_lock::LockState,
+    /// Screen capture (ext-image-copy-capture).
+    pub capture: crate::handlers::capture::Capture,
 }
 
 impl Quilti {
@@ -109,6 +111,7 @@ impl Quilti {
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
         let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
+        let capture = crate::handlers::capture::Capture::new(&dh);
         let session_lock_state =
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
@@ -155,6 +158,7 @@ impl Quilti {
             layer_focus: None,
             session_lock_state,
             lock: Default::default(),
+            capture,
         })
     }
 

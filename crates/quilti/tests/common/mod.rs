@@ -307,13 +307,26 @@ impl Session {
     pub fn screenshot(&self, path: &Path) -> (u32, u32, Vec<u8>) {
         let reply = self.ipc(serde_json::json!({"cmd": "screenshot", "path": path}));
         assert_eq!(reply, serde_json::json!("ok"));
-        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
-        let mut reader = decoder.read_info().unwrap();
-        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut buf).unwrap();
-        buf.truncate(info.buffer_size());
-        (info.width, info.height, buf)
+        read_png(path)
     }
+}
+
+/// Decodes a PNG to (width, height, RGBA8); RGB images get opaque alpha.
+pub fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    if info.color_type == png::ColorType::Rgb {
+        buf = buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+    }
+    (info.width, info.height, buf)
 }
 
 pub fn pixel(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 4] {

@@ -2,6 +2,7 @@
 //! needs a small trait impl telling it where its state lives and what to do on
 //! the few events that need compositor policy.
 
+pub mod capture;
 mod compositor;
 mod decoration;
 mod dmabuf;
