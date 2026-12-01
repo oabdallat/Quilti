@@ -1,11 +1,12 @@
-//! Window management glue: Smithay windows <-> the `quilti-layout` workspace.
+//! Window management glue: Smithay windows <-> the `quilti-layout` desktop.
 //!
 //! The layout decides where every window goes; this module tells clients
-//! (configure: size + xdg states) and places them in the `Space`.
+//! (configure: size + xdg states) and keeps the `Space` showing exactly the
+//! visible windows of the current workspace.
 
 use std::collections::HashMap;
 
-use quilti_layout::{FloatRules, Gaps, Layer, Rect, WindowId, WindowInfo, Workspace, should_float};
+use quilti_layout::{Desktop, FloatRules, Gaps, Layer, Rect, WindowId, WindowInfo, Workspace, should_float};
 use smithay::{
     desktop::Window,
     reexports::{
@@ -21,12 +22,14 @@ use crate::state::Quilti;
 
 /// Window-management state that lives in [`Quilti`].
 pub struct Shell {
-    pub workspace: Workspace,
+    pub desktop: Desktop,
     pub float_rules: FloatRules,
-    /// Toplevels that exist but are not in the `Space` (no buffer yet / unmapped).
-    pub pending: Vec<Window>,
+    /// Every toplevel we know, mapped or not.
+    pub windows: Vec<Window>,
     /// Decisions and requests for windows that are not mapped yet.
     pub unmapped: HashMap<WindowId, Unmapped>,
+    /// Windows using server-side decorations (we draw their title bar).
+    pub ssd: std::collections::HashSet<WindowId>,
     next_id: u64,
 }
 
@@ -42,10 +45,11 @@ pub struct Unmapped {
 impl Default for Shell {
     fn default() -> Self {
         Shell {
-            workspace: Workspace::new(Rect::default(), Gaps::default()),
+            desktop: Desktop::new(Rect::default(), Gaps::default()),
             float_rules: FloatRules::default(),
-            pending: Vec::new(),
+            windows: Vec::new(),
             unmapped: HashMap::new(),
+            ssd: Default::default(),
             next_id: 1,
         }
     }
@@ -56,24 +60,34 @@ impl Quilti {
         window.user_data().get::<WindowId>().copied()
     }
 
-    fn all_windows(&self) -> impl Iterator<Item = &Window> {
-        self.space.elements().chain(self.shell.pending.iter())
+    /// The visible workspace.
+    pub fn ws(&mut self) -> &mut Workspace {
+        self.shell.desktop.current()
+    }
+
+    pub fn ws_ref(&self) -> &Workspace {
+        self.shell.desktop.current_ref()
     }
 
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.all_windows()
+        self.shell
+            .windows
+            .iter()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned()
     }
 
     pub fn window_by_id(&self, id: WindowId) -> Option<Window> {
-        self.all_windows()
+        self.shell
+            .windows
+            .iter()
             .find(|w| Self::window_id(w) == Some(id))
             .cloned()
     }
 
+    /// Mapped = the client has shown it and it is part of the layout (on any workspace).
     pub fn is_mapped(&self, window: &Window) -> bool {
-        self.space.elements().any(|w| w == window)
+        Self::window_id(window).is_some_and(|id| self.shell.desktop.contains(id))
     }
 
     pub fn has_buffer(window: &Window) -> bool {
@@ -85,24 +99,24 @@ impl Quilti {
         })
     }
 
-    /// Keeps the workspace's area in sync with the primary output.
+    /// Keeps the workspaces' area in sync with the primary output.
     pub fn output_changed(&mut self) {
         let Some(geo) = self.primary_output().and_then(|o| self.space.output_geometry(&o)) else {
             return;
         };
         let rect = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
-        self.shell.workspace.set_area(rect);
-        self.shell.workspace.set_output(rect);
+        self.shell.desktop.set_area(rect);
+        self.shell.desktop.set_output(rect);
         self.apply_layout();
     }
 
-    /// A new toplevel: give it an id; it joins the layout on its first commit.
+    /// A new toplevel: give it an id; it joins the layout when it maps.
     pub fn add_window(&mut self, window: Window) {
         let id = WindowId(self.shell.next_id);
         self.shell.next_id += 1;
         window.user_data().insert_if_missing(|| id);
         tracing::info!(id = id.0, "new toplevel");
-        self.shell.pending.push(window);
+        self.shell.windows.push(window);
     }
 
     /// The first (bufferless) commit: app id, parent and size limits are known
@@ -118,12 +132,13 @@ impl Quilti {
         let state = *entry;
         tracing::info!(id = id.0, app_id = info.app_id, float, "new window configured");
         if let Some(t) = window.toplevel() {
-            let mut predicted = self.shell.workspace.clone();
+            let mut predicted = self.ws_ref().clone();
             Self::join(&mut predicted, id, state);
             if let Some(p) = predicted.placements().into_iter().find(|p| p.id == id) {
+                let content = self.content_rect(id, p.rect, p.layer, predicted.in_stack(id));
                 configure(
                     t,
-                    p.rect,
+                    content,
                     p.layer,
                     true,
                     p.layer == Layer::Floating && state.float,
@@ -145,31 +160,30 @@ impl Quilti {
         }
     }
 
-    /// Moves a pending window into the space and the layout once it has a buffer.
+    /// Puts a window into the layout once it has a buffer.
     pub fn map_if_ready(&mut self, window: &Window) {
-        if !Self::has_buffer(window) {
+        if !Self::has_buffer(window) || self.is_mapped(window) {
             return;
         }
-        let Some(pos) = self.shell.pending.iter().position(|w| w == window) else {
-            return;
-        };
-        let window = self.shell.pending.remove(pos);
-        let Some(id) = Self::window_id(&window) else {
-            return;
-        };
+        let Some(id) = Self::window_id(window) else { return };
         let state = match self.shell.unmapped.remove(&id) {
             Some(state) => state,
             // A buffer without the initial bufferless commit: decide now.
             None => Unmapped {
-                float: should_float(&window_info(&window), &self.shell.float_rules),
+                float: should_float(&window_info(window), &self.shell.float_rules),
                 ..Default::default()
             },
         };
-        Self::join(&mut self.shell.workspace, id, state);
-        self.space.map_element(window.clone(), (0, 0), false);
-        if self.shell.workspace.is_floating(id) && state.float {
+        Self::join(self.ws(), id, state);
+        if self.ws_ref().is_floating(id) && state.float {
             let size = window.geometry().size;
-            self.shell.workspace.center_floating(id, (size.w, size.h));
+            // The frame includes our title bar above the content.
+            let bar = if self.shell.ssd.contains(&id) {
+                quilti_layout::TAB_BAR_HEIGHT
+            } else {
+                0
+            };
+            self.ws().center_floating(id, (size.w, size.h + bar));
         }
         self.apply_layout();
     }
@@ -181,15 +195,19 @@ impl Quilti {
         maximized: Option<bool>,
         fullscreen: Option<bool>,
     ) {
-        let Some(id) = self.toplevel_id(surface) else {
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
-        if self.shell.workspace.contains(id) {
+        let Some(id) = Self::window_id(&window) else {
+            return;
+        };
+        if let Some(i) = self.shell.desktop.workspace_of(id) {
+            let ws = self.shell.desktop.workspace_mut(i);
             if let Some(on) = fullscreen {
-                self.shell.workspace.set_fullscreen(id, on);
+                ws.set_fullscreen(id, on);
             }
             if let Some(on) = maximized {
-                self.shell.workspace.set_maximized(id, on);
+                ws.set_maximized(id, on);
             }
             self.apply_layout();
         } else {
@@ -201,24 +219,20 @@ impl Quilti {
                 entry.maximized = on;
             }
             // Already configured once: tell the client about the new state.
-            if let Some(window) = self
-                .window_for_surface(surface.wl_surface())
-                .filter(|_| surface.is_initial_configure_sent())
-            {
+            if surface.is_initial_configure_sent() {
                 self.place_new_window(&window);
                 surface.send_pending_configure();
             }
         }
     }
 
-    /// The client hid its window (e.g. minimised to tray). Per xdg-shell it must
-    /// start over with a bufferless commit, which we answer with a fresh configure.
+    /// The client hid its window (e.g. minimised to tray). It must start over
+    /// with a bufferless commit, which gets a fresh configure.
     pub fn unmap_by_client(&mut self, window: &Window) {
         let id = Self::window_id(window);
         tracing::info!(id = id.map(|i| i.0), "toplevel unmapped by client");
-        self.space.unmap_elem(window);
         if let Some(id) = id {
-            self.shell.workspace.remove_window(id);
+            self.shell.desktop.remove_window(id);
             self.shell.unmapped.remove(&id);
         }
         if let Some(t) = window.toplevel() {
@@ -232,7 +246,6 @@ impl Quilti {
                 }
             });
         }
-        self.shell.pending.push(window.clone());
         self.apply_layout();
     }
 
@@ -242,19 +255,32 @@ impl Quilti {
         };
         let id = Self::window_id(&window);
         tracing::info!(id = id.map(|i| i.0), "toplevel destroyed");
-        self.shell.pending.retain(|w| w != &window);
+        self.shell.windows.retain(|w| w != &window);
         self.space.unmap_elem(&window);
         if let Some(id) = id {
-            self.shell.workspace.remove_window(id);
+            self.shell.desktop.remove_window(id);
             self.shell.unmapped.remove(&id);
         }
         self.apply_layout();
     }
 
-    /// Pushes the workspace's placements to clients and the space: configure
-    /// size and states, position, stacking order and keyboard focus.
+    /// Pushes the visible workspace's placements to clients and the space:
+    /// configure size and states, position, stacking order, which windows are
+    /// shown at all, and keyboard focus.
     pub fn apply_layout(&mut self) {
-        let placements = self.shell.workspace.placements();
+        let placements = self.ws_ref().placements();
+        let visible: Vec<WindowId> = placements
+            .iter()
+            .filter(|p| p.layer != Layer::Hidden)
+            .map(|p| p.id)
+            .collect();
+        // Hide windows that are not on screen (other workspaces, inactive tabs).
+        let shown: Vec<Window> = self.space.elements().cloned().collect();
+        for w in shown {
+            if !Self::window_id(&w).is_some_and(|id| visible.contains(&id)) {
+                self.space.unmap_elem(&w);
+            }
+        }
         for p in &placements {
             let Some(window) = self.window_by_id(p.id) else {
                 continue;
@@ -263,19 +289,20 @@ impl Quilti {
                 continue;
             };
             // Dialogs and other always-floating windows keep the size they chose.
-            let self_sized = p.layer == Layer::Floating && self.shell.workspace.is_always_float(p.id);
-            configure(toplevel, p.rect, p.layer, p.focused, self_sized);
-            if self.is_mapped(&window) {
+            let self_sized = p.layer == Layer::Floating && self.ws_ref().is_always_float(p.id);
+            let content = self.content_rect(p.id, p.rect, p.layer, self.ws_ref().in_stack(p.id));
+            configure(toplevel, content, p.layer, p.focused, self_sized);
+            if p.layer != Layer::Hidden {
                 let geo = window.geometry();
                 self.space.map_element(
                     window.clone(),
-                    (p.rect.x - geo.loc.x, p.rect.y - geo.loc.y),
+                    (content.x - geo.loc.x, content.y - geo.loc.y),
                     false,
                 );
             }
         }
-        for p in &placements {
-            if let Some(window) = self.window_by_id(p.id).filter(|w| self.is_mapped(w)) {
+        for p in placements.iter().filter(|p| p.layer != Layer::Hidden) {
+            if let Some(window) = self.window_by_id(p.id) {
                 self.space.raise_element(&window, false);
             }
         }
@@ -284,11 +311,9 @@ impl Quilti {
 
     fn sync_keyboard_focus(&mut self) {
         let target = self
-            .shell
-            .workspace
+            .ws_ref()
             .focused()
             .and_then(|id| self.window_by_id(id))
-            .filter(|w| self.is_mapped(w))
             .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()));
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
@@ -298,29 +323,43 @@ impl Quilti {
         }
     }
 
+    /// Whether we draw a title bar for this window: it asked for server-side
+    /// decorations, isn't a tab of a stack, and isn't fullscreen.
+    pub fn has_title_bar(&self, id: WindowId, layer: Layer) -> bool {
+        self.shell.ssd.contains(&id)
+            && matches!(layer, Layer::Tiled | Layer::Floating | Layer::Maximized)
+            && !self.ws_ref().in_stack(id)
+    }
+
+    /// The part of a placement the client draws in (below our title bar).
+    fn content_rect(&self, id: WindowId, rect: Rect, layer: Layer, stacked: bool) -> Rect {
+        let bar = quilti_layout::TAB_BAR_HEIGHT;
+        if self.shell.ssd.contains(&id)
+            && matches!(layer, Layer::Tiled | Layer::Floating | Layer::Maximized)
+            && !stacked
+            && rect.h > bar
+        {
+            Rect::new(rect.x, rect.y + bar, rect.w, rect.h - bar)
+        } else {
+            rect
+        }
+    }
+
     /// Click to focus.
     pub fn focus_window(&mut self, window: &Window) {
         if let Some(id) = Self::window_id(window) {
-            self.shell.workspace.focus(id);
+            self.ws().focus(id);
             self.apply_layout();
         }
     }
 
     pub fn focused_window(&self) -> Option<Window> {
-        self.shell
-            .workspace
-            .focused()
-            .and_then(|id| self.window_by_id(id))
+        self.ws_ref().focused().and_then(|id| self.window_by_id(id))
     }
 
     pub fn window_title_and_app_id(window: &Window) -> (String, String) {
         let info = window_info(window);
         (info.title, info.app_id)
-    }
-
-    pub fn toplevel_id(&self, toplevel: &ToplevelSurface) -> Option<WindowId> {
-        self.window_for_surface(toplevel.wl_surface())
-            .and_then(|w| Self::window_id(&w))
     }
 }
 
@@ -334,19 +373,7 @@ fn configure(toplevel: &ToplevelSurface, rect: Rect, layer: Layer, focused: bool
         } else {
             Some((rect.w, rect.h).into())
         };
-        let tiled = layer == Layer::Tiled;
-        for st in [
-            State::TiledLeft,
-            State::TiledRight,
-            State::TiledTop,
-            State::TiledBottom,
-        ] {
-            if tiled {
-                s.states.set(st);
-            } else {
-                s.states.unset(st);
-            }
-        }
+        let tiled = matches!(layer, Layer::Tiled | Layer::Hidden);
         let mut flag = |st, on: bool| {
             if on {
                 s.states.set(st);
@@ -354,6 +381,14 @@ fn configure(toplevel: &ToplevelSurface, rect: Rect, layer: Layer, focused: bool
                 s.states.unset(st);
             }
         };
+        for st in [
+            State::TiledLeft,
+            State::TiledRight,
+            State::TiledTop,
+            State::TiledBottom,
+        ] {
+            flag(st, tiled);
+        }
         flag(State::Maximized, layer == Layer::Maximized);
         flag(State::Fullscreen, layer == Layer::Fullscreen);
         flag(State::Activated, focused);

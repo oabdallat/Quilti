@@ -24,6 +24,11 @@ pub(crate) enum Node {
     Leaf {
         window: WindowId,
     },
+    /// Tabbed windows sharing one tile; only `active` is shown.
+    Stack {
+        windows: Vec<WindowId>,
+        active: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,7 @@ impl Tree {
     fn collect_windows(&self, n: NodeId, out: &mut Vec<WindowId>) {
         match &self.slot(n).node {
             Node::Leaf { window } => out.push(*window),
+            Node::Stack { windows, .. } => out.extend(windows.iter().copied()),
             Node::Split { children, .. } => {
                 for c in children {
                     self.collect_windows(*c, out);
@@ -109,12 +115,17 @@ impl Tree {
         self.free.push(n.0);
     }
 
+    /// The tile node (leaf or stack) holding `id`.
     pub(crate) fn leaf_of(&self, id: WindowId) -> Option<NodeId> {
         self.slots.iter().enumerate().find_map(|(i, s)| match s {
             Some(Slot {
                 node: Node::Leaf { window },
                 ..
             }) if *window == id => Some(NodeId(i)),
+            Some(Slot {
+                node: Node::Stack { windows, .. },
+                ..
+            }) if windows.contains(&id) => Some(NodeId(i)),
             _ => None,
         })
     }
@@ -123,7 +134,7 @@ impl Tree {
         let p = self.parent(n)?;
         match &self.slot(p).node {
             Node::Split { children, .. } => children.iter().position(|c| *c == n).map(|i| (p, i)),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
@@ -293,6 +304,15 @@ impl Tree {
             self.leaf_of(t)
                 .zip(rects.iter().find(|(w, _)| *w == t).map(|(_, r)| *r))
         });
+        if let Some((node, _)) = target
+            && let Node::Stack { windows, active } = &mut self.slot_mut(node).node
+        {
+            // A new window opened from a stack becomes its newest tab.
+            windows.push(new);
+            *active = windows.len() - 1;
+            self.release(leaf);
+            return;
+        }
         match target {
             Some((node, rect)) => {
                 let axis = if rect.w > rect.h { Axis::Row } else { Axis::Column };
@@ -342,6 +362,16 @@ impl Tree {
         let Some(leaf) = self.leaf_of(id) else {
             return false;
         };
+        if let Node::Stack { windows, active } = &mut self.slot_mut(leaf).node
+            && windows.len() > 1
+        {
+            let idx = windows.iter().position(|w| *w == id).unwrap_or(0);
+            windows.remove(idx);
+            if idx < *active || *active >= windows.len() {
+                *active = active.saturating_sub(1);
+            }
+            return true;
+        }
         self.detach(leaf);
         self.release(leaf);
         true
@@ -351,7 +381,7 @@ impl Tree {
         let p = self.parent(self.leaf_of(id)?)?;
         match self.node(p) {
             Node::Split { axis, .. } => Some(*axis),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
@@ -380,31 +410,17 @@ impl Tree {
     fn arrange_node(&self, n: NodeId, rect: Rect, inner: i32, out: &mut Vec<(WindowId, Rect)>) {
         match &self.slot(n).node {
             Node::Leaf { window } => out.push((*window, rect)),
+            Node::Stack { windows, .. } => out.extend(windows.iter().map(|w| (*w, rect))),
             Node::Split {
                 axis,
                 children,
                 weights,
             } => {
-                let len = if *axis == Axis::Row { rect.w } else { rect.h };
-                let n = children.len() as i32;
-                // Shrink the gaps of a split too small to give every tile a pixel.
-                let gap = inner.min(((len - n) / (n - 1).max(1)).max(0));
-                let avail = (len - gap * (n - 1)).max(0);
-                let mut pos = 0;
-                for (i, (c, w)) in children.iter().zip(weights).enumerate() {
-                    let left_after = (n - 1 - i as i32) * (1 + gap);
-                    let size = if i + 1 == children.len() {
-                        (len - pos).max(1)
-                    } else {
-                        // Never hand out 0 px: a zero size means "client decides" in xdg-shell.
-                        ((avail as f64 * w).floor() as i32).clamp(1, (len - pos - left_after).max(1))
-                    };
-                    let r = match axis {
-                        Axis::Row => Rect::new(rect.x + pos, rect.y, size, rect.h),
-                        Axis::Column => Rect::new(rect.x, rect.y + pos, rect.w, size),
-                    };
+                for (c, r) in children
+                    .iter()
+                    .zip(split_child_rects(*axis, weights, rect, inner))
+                {
                     self.arrange_node(*c, r, inner, out);
-                    pos += size + gap;
                 }
             }
         }
@@ -425,6 +441,16 @@ impl Tree {
                     Node::Leaf { window } => {
                         if !seen_windows.insert(*window) {
                             return Err(format!("window {window:?} appears twice"));
+                        }
+                    }
+                    Node::Stack { windows, active } => {
+                        if windows.is_empty() || *active >= windows.len() {
+                            return Err(format!("bad stack {windows:?} active {active}"));
+                        }
+                        for window in windows {
+                            if !seen_windows.insert(*window) {
+                                return Err(format!("window {window:?} appears twice"));
+                            }
                         }
                     }
                     Node::Split {
@@ -458,6 +484,406 @@ impl Tree {
     }
 }
 
+/// Smallest tile size resizing allows, in logical px.
+pub const MIN_TILE: i32 = 64;
+
+/// The gap actually used by a split of `n` children over `len` px: gaps shrink
+/// (down to 0) when the split is too small to give every tile a pixel.
+fn effective_gap(len: i32, n: i32, inner: i32) -> i32 {
+    inner.min(((len - n) / (n - 1).max(1)).max(0))
+}
+
+/// Rectangles of a split's children. Never 0 px (0 means "client decides" in
+/// xdg-shell); rounding leftovers go to the last child.
+fn split_child_rects(axis: Axis, weights: &[f64], rect: Rect, inner: i32) -> Vec<Rect> {
+    let len = if axis == Axis::Row { rect.w } else { rect.h };
+    let n = weights.len() as i32;
+    let gap = effective_gap(len, n, inner);
+    let avail = (len - gap * (n - 1)).max(0);
+    let mut pos = 0;
+    let mut out = Vec::with_capacity(weights.len());
+    for (i, w) in weights.iter().enumerate() {
+        let left_after = (n - 1 - i as i32) * (1 + gap);
+        let size = if i + 1 == weights.len() {
+            (len - pos).max(1)
+        } else {
+            // The epsilon keeps 1272 * (400/1272) from flooring to 399.
+            ((avail as f64 * w + 1e-6).floor() as i32).clamp(1, (len - pos - left_after).max(1))
+        };
+        out.push(match axis {
+            Axis::Row => Rect::new(rect.x + pos, rect.y, size, rect.h),
+            Axis::Column => Rect::new(rect.x, rect.y + pos, rect.w, size),
+        });
+        pos += size + gap;
+    }
+    out
+}
+
+/// A draggable gap between two neighbouring children of a split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Boundary {
+    split: NodeId,
+    index: usize,
+    axis: Axis,
+}
+
+impl Boundary {
+    /// `Row` for a vertical gap (drag left/right), `Column` for a horizontal one.
+    pub fn axis(&self) -> Axis {
+        self.axis
+    }
+}
+
+impl Tree {
+    /// Rectangle of every node, keyed by node.
+    fn node_rects(&self, area: Rect, gaps: Gaps) -> std::collections::HashMap<NodeId, Rect> {
+        fn go(t: &Tree, n: NodeId, r: Rect, inner: i32, out: &mut std::collections::HashMap<NodeId, Rect>) {
+            out.insert(n, r);
+            if let Node::Split {
+                axis,
+                children,
+                weights,
+            } = t.node(n)
+            {
+                for (c, cr) in children.iter().zip(split_child_rects(*axis, weights, r, inner)) {
+                    go(t, *c, cr, inner, out);
+                }
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        if let Some(root) = self.root {
+            go(self, root, area.shrink(gaps.outer), gaps.inner, &mut out);
+        }
+        out
+    }
+
+    /// Nearest ancestor split along `dir`'s axis where `id`'s branch has a
+    /// neighbour in `dir`: (split, our child index, neighbour index).
+    fn neighbour_split(&self, id: WindowId, dir: Direction) -> Option<(NodeId, usize, usize)> {
+        let mut child = self.leaf_of(id)?;
+        while let Some((g, idx)) = self.index_in_parent(child) {
+            if self.split_axis(g) == Some(dir.axis()) {
+                let next = if dir.forward() {
+                    idx.checked_add(1)
+                } else {
+                    idx.checked_sub(1)
+                };
+                if let Some(next) = next.filter(|n| *n < self.child_count(g)) {
+                    return Some((g, idx, next));
+                }
+            }
+            child = g;
+        }
+        None
+    }
+
+    /// Grows `id`'s edge in `dir` by `px` (negative shrinks), moving the nearest
+    /// boundary on that side. Tiles never go below [`MIN_TILE`]. False if there is
+    /// no boundary there or nothing changed.
+    pub fn resize(&mut self, id: WindowId, dir: Direction, px: i32, area: Rect, gaps: Gaps) -> bool {
+        let Some((g, a, b)) = self.neighbour_split(id, dir) else {
+            return false;
+        };
+        let rects = self.node_rects(area, gaps);
+        let Some(g_rect) = rects.get(&g).copied() else {
+            return false;
+        };
+        let len = if dir.axis() == Axis::Row {
+            g_rect.w
+        } else {
+            g_rect.h
+        };
+        let n = self.child_count(g) as i32;
+        let avail = (len - effective_gap(len, n, gaps.inner) * (n - 1)) as f64;
+        let Node::Split { weights, .. } = &mut self.slot_mut(g).node else {
+            return false;
+        };
+        let (a_px, b_px) = (weights[a] * avail, weights[b] * avail);
+        let min = MIN_TILE as f64;
+        if a_px + b_px < 2.0 * min {
+            return false;
+        }
+        let new_a = (a_px + px as f64).clamp(min, a_px + b_px - min);
+        if (new_a - a_px).abs() < 0.5 {
+            return false;
+        }
+        weights[a] = new_a / avail;
+        weights[b] = (a_px + b_px - new_a) / avail;
+        true
+    }
+
+    /// The gap under `point`, preferring the innermost split.
+    pub fn boundary_at(&self, point: (i32, i32), area: Rect, gaps: Gaps) -> Option<Boundary> {
+        const SLOP: i32 = 2;
+        let rects = self.node_rects(area, gaps);
+        let mut best: Option<(i64, Boundary)> = None;
+        for (node, r) in &rects {
+            let Node::Split { axis, children, .. } = self.node(*node) else {
+                continue;
+            };
+            for i in 0..children.len().saturating_sub(1) {
+                let (Some(a), Some(b)) = (rects.get(&children[i]), rects.get(&children[i + 1])) else {
+                    continue;
+                };
+                let hit = match axis {
+                    Axis::Row => {
+                        point.0 >= a.right() - SLOP
+                            && point.0 < b.x + SLOP
+                            && point.1 >= r.y
+                            && point.1 < r.bottom()
+                    }
+                    Axis::Column => {
+                        point.1 >= a.bottom() - SLOP
+                            && point.1 < b.y + SLOP
+                            && point.0 >= r.x
+                            && point.0 < r.right()
+                    }
+                };
+                let size = r.w as i64 * r.h as i64;
+                if hit && best.is_none_or(|(s, _)| size < s) {
+                    best = Some((
+                        size,
+                        Boundary {
+                            split: *node,
+                            index: i,
+                            axis: *axis,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, b)| b)
+    }
+
+    /// Moves a boundary so the gap is centred on `point` (clamped to [`MIN_TILE`]).
+    pub fn drag_boundary(&mut self, b: Boundary, point: (i32, i32), area: Rect, gaps: Gaps) {
+        if !self.is_live(b.split) || self.child_count(b.split) <= b.index + 1 {
+            return;
+        }
+        let rects = self.node_rects(area, gaps);
+        let (Some(c0), Some(c1)) = (
+            self.child_at(b.split, b.index),
+            self.child_at(b.split, b.index + 1),
+        ) else {
+            return;
+        };
+        let (Some(r0), Some(r1)) = (rects.get(&c0), rects.get(&c1)) else {
+            return;
+        };
+        let (start, s0, s1, p) = match b.axis {
+            Axis::Row => (r0.x, r0.w, r1.w, point.0),
+            Axis::Column => (r0.y, r0.h, r1.h, point.1),
+        };
+        let gap = match b.axis {
+            Axis::Row => r1.x - r0.right(),
+            Axis::Column => r1.y - r0.bottom(),
+        };
+        let total = s0 + s1;
+        if total < 2 * MIN_TILE {
+            return;
+        }
+        let new0 = (p - start - gap / 2).clamp(MIN_TILE, total - MIN_TILE);
+        if let Node::Split { weights, .. } = &mut self.slot_mut(b.split).node {
+            let t = weights[b.index] + weights[b.index + 1];
+            weights[b.index] = t * new0 as f64 / total as f64;
+            weights[b.index + 1] = t - weights[b.index];
+        }
+    }
+
+    /// Adds `new` as the active tab of the stack holding `member`.
+    pub fn join_stack(&mut self, new: WindowId, member: WindowId) {
+        if self.contains(new) {
+            return;
+        }
+        if let Some(n) = self.leaf_of(member)
+            && let Node::Stack { windows, active } = &mut self.slot_mut(n).node
+        {
+            windows.push(new);
+            *active = windows.len() - 1;
+        }
+    }
+
+    /// Renames window `old` to `new` in place (`new` must not be in the tree).
+    pub fn rename(&mut self, old: WindowId, new: WindowId) {
+        if self.contains(new) {
+            return;
+        }
+        for slot in self.slots.iter_mut().flatten() {
+            match &mut slot.node {
+                Node::Leaf { window } if *window == old => *window = new,
+                Node::Stack { windows, .. } => {
+                    windows.iter_mut().filter(|w| **w == old).for_each(|w| *w = new)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Exchanges the places of two windows (tiles or tabs).
+    pub fn swap_windows(&mut self, a: WindowId, b: WindowId) {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return;
+        }
+        for slot in self.slots.iter_mut().flatten() {
+            let swap = |w: &mut WindowId| {
+                if *w == a {
+                    *w = b;
+                } else if *w == b {
+                    *w = a;
+                }
+            };
+            match &mut slot.node {
+                Node::Leaf { window } => swap(window),
+                Node::Stack { windows, .. } => windows.iter_mut().for_each(swap),
+                Node::Split { .. } => {}
+            }
+        }
+    }
+}
+
+/// A tile as laid out: one window, or a stack of tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileRect {
+    pub windows: Vec<WindowId>,
+    pub active: usize,
+    pub stacked: bool,
+    pub rect: Rect,
+}
+
+impl Tree {
+    /// Tiles (not windows) with their rectangles, in tree order.
+    pub fn tiles(&self, area: Rect, gaps: Gaps) -> Vec<TileRect> {
+        let rects = self.arrange(area, gaps);
+        let mut out = Vec::new();
+        let mut i = 0;
+        let mut nodes = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_tiles(root, &mut nodes);
+        }
+        for n in nodes {
+            match self.node(n) {
+                Node::Leaf { window } => {
+                    out.push(TileRect {
+                        windows: vec![*window],
+                        active: 0,
+                        stacked: false,
+                        rect: rects[i].1,
+                    });
+                    i += 1;
+                }
+                Node::Stack { windows, active } => {
+                    out.push(TileRect {
+                        windows: windows.clone(),
+                        active: *active,
+                        stacked: true,
+                        rect: rects[i].1,
+                    });
+                    i += windows.len();
+                }
+                Node::Split { .. } => {}
+            }
+        }
+        out
+    }
+
+    fn collect_tiles(&self, n: NodeId, out: &mut Vec<NodeId>) {
+        match self.node(n) {
+            Node::Split { children, .. } => children.iter().for_each(|c| self.collect_tiles(*c, out)),
+            _ => out.push(n),
+        }
+    }
+
+    /// Super+S: a window becomes a stack of one; a stack is split back into tiles
+    /// along its longer side.
+    pub fn toggle_stack(&mut self, id: WindowId, area: Rect, gaps: Gaps) {
+        let Some(node) = self.leaf_of(id) else { return };
+        let rect = self
+            .arrange(area, gaps)
+            .into_iter()
+            .find(|(w, _)| *w == id)
+            .map(|(_, r)| r);
+        match self.node(node).clone() {
+            Node::Leaf { window } => {
+                self.slot_mut(node).node = Node::Stack {
+                    windows: vec![window],
+                    active: 0,
+                };
+            }
+            Node::Stack { windows, .. } if windows.len() == 1 => {
+                self.slot_mut(node).node = Node::Leaf { window: windows[0] };
+            }
+            Node::Stack { windows, .. } => {
+                let axis = match rect {
+                    Some(r) if r.w <= r.h => Axis::Column,
+                    _ => Axis::Row,
+                };
+                let n = windows.len();
+                let leaves: Vec<NodeId> = windows.iter().map(|w| self.new_leaf(*w)).collect();
+                self.slot_mut(node).node = Node::Split {
+                    axis,
+                    children: leaves.clone(),
+                    weights: vec![1.0 / n as f64; n],
+                };
+                for l in leaves {
+                    self.slot_mut(l).parent = Some(node);
+                }
+                self.merge_into_parent(node);
+            }
+            Node::Split { .. } => {}
+        }
+    }
+
+    /// Makes `id` the visible tab of its stack.
+    pub fn set_active(&mut self, id: WindowId) {
+        if let Some(node) = self.leaf_of(id)
+            && let Node::Stack { windows, active } = &mut self.slot_mut(node).node
+            && let Some(i) = windows.iter().position(|w| *w == id)
+        {
+            *active = i;
+        }
+    }
+
+    /// The neighbouring tab of `id` in its stack, if any.
+    pub fn stack_step(&self, id: WindowId, forward: bool) -> Option<WindowId> {
+        let node = self.leaf_of(id)?;
+        let Node::Stack { windows, .. } = self.node(node) else {
+            return None;
+        };
+        let i = windows.iter().position(|w| *w == id)?;
+        let j = if forward {
+            i.checked_add(1)?
+        } else {
+            i.checked_sub(1)?
+        };
+        windows.get(j).copied()
+    }
+
+    pub fn in_stack(&self, id: WindowId) -> bool {
+        self.leaf_of(id)
+            .is_some_and(|n| matches!(self.node(n), Node::Stack { .. }))
+    }
+
+    /// Takes `id` out of its multi-window stack and puts it beside the stack.
+    fn pop_out_of_stack(&mut self, stack: NodeId, id: WindowId, dir: Direction) {
+        if let Node::Stack { windows, active } = &mut self.slot_mut(stack).node {
+            let idx = windows.iter().position(|w| *w == id).unwrap_or(0);
+            windows.remove(idx);
+            if idx < *active || *active >= windows.len() {
+                *active = active.saturating_sub(1);
+            }
+        }
+        let leaf = self.new_leaf(id);
+        match self.index_in_parent(stack) {
+            Some((p, idx)) if self.split_axis(p) == Some(dir.axis()) => {
+                self.insert_child(p, if dir.forward() { idx + 1 } else { idx }, leaf);
+            }
+            _ => {
+                self.wrap(stack, leaf, dir.axis(), !dir.forward());
+            }
+        }
+    }
+}
+
 /// Result of moving a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveOutcome {
@@ -472,6 +898,12 @@ impl Tree {
         fn go(t: &Tree, n: NodeId, out: &mut String) {
             match t.node(n) {
                 Node::Leaf { window } => out.push_str(&window.0.to_string()),
+                Node::Stack { windows, .. } => {
+                    out.push_str("S[");
+                    let ids: Vec<String> = windows.iter().map(|w| w.0.to_string()).collect();
+                    out.push_str(&ids.join(","));
+                    out.push(']');
+                }
                 Node::Split { axis, children, .. } => {
                     out.push_str(if *axis == Axis::Row { "Row[" } else { "Col[" });
                     for (i, c) in children.iter().enumerate() {
@@ -494,21 +926,21 @@ impl Tree {
     fn split_axis(&self, n: NodeId) -> Option<Axis> {
         match self.node(n) {
             Node::Split { axis, .. } => Some(*axis),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
     fn child_at(&self, split: NodeId, i: usize) -> Option<NodeId> {
         match self.node(split) {
             Node::Split { children, .. } => children.get(i).copied(),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
     fn child_count(&self, split: NodeId) -> usize {
         match self.node(split) {
             Node::Split { children, .. } => children.len(),
-            Node::Leaf { .. } => 0,
+            Node::Leaf { .. } | Node::Stack { .. } => 0,
         }
     }
 
@@ -519,6 +951,26 @@ impl Tree {
         let Some(leaf) = self.leaf_of(id) else {
             return MoveOutcome::AtEdge;
         };
+        if let Node::Stack { windows, .. } = self.node(leaf).clone()
+            && windows.len() > 1
+        {
+            // Left/Right reorders tabs; past the last tab, or Up/Down, leaves the stack.
+            if dir.axis() == Axis::Row
+                && let Some(other) = self.stack_step(id, dir.forward())
+            {
+                if let Node::Stack { windows, active } = &mut self.slot_mut(leaf).node {
+                    let (i, j) = (
+                        windows.iter().position(|w| *w == id).unwrap_or(0),
+                        windows.iter().position(|w| *w == other).unwrap_or(0),
+                    );
+                    windows.swap(i, j);
+                    *active = j;
+                }
+                return MoveOutcome::Moved;
+            }
+            self.pop_out_of_stack(leaf, id, dir);
+            return MoveOutcome::Moved;
+        }
         let axis = dir.axis();
 
         // 1. Nearest ancestor split along `axis` where our branch has a neighbour.
@@ -546,6 +998,18 @@ impl Tree {
                 };
                 match self.split_axis(neighbour) {
                     // 2a. Neighbour is a tile: swap places (weights stay put).
+                    None if matches!(self.node(neighbour), Node::Stack { .. })
+                        && matches!(self.node(leaf), Node::Leaf { .. }) =>
+                    {
+                        // Moving a window onto a stack adds it as the active tab.
+                        let survivor = self.detach_deferred(leaf);
+                        self.release(leaf);
+                        if let Node::Stack { windows, active } = &mut self.slot_mut(neighbour).node {
+                            windows.push(id);
+                            *active = windows.len() - 1;
+                        }
+                        self.settle(survivor);
+                    }
                     None => {
                         if let Node::Split { children, .. } = &mut self.slot_mut(g).node {
                             let i = children.iter().position(|x| *x == leaf).unwrap_or(0);
@@ -903,5 +1367,74 @@ mod tests {
                 prop_assert_eq!(t.windows().len(), n as usize);
             }
         }
+    }
+
+    // ---- resize ------------------------------------------------------------
+
+    #[test]
+    fn grow_right_moves_boundary() {
+        let mut t = build(&[(1, None), (2, Some((1, Right)))]);
+        assert!(t.resize(w(1), Right, 32, AREA, G));
+        let r = rects(&t);
+        assert_eq!((r[0].1.w, r[1].1.w), (668, 604));
+        assert!(
+            t.resize(w(2), Left, 32, AREA, G),
+            "growing 2 leftwards moves the same boundary back"
+        );
+        let r = rects(&t);
+        assert_eq!((r[0].1.w, r[1].1.w), (636, 636));
+    }
+
+    #[test]
+    fn shrink_clamps_at_min() {
+        let mut t = build(&[(1, None), (2, Some((1, Right)))]);
+        assert!(t.resize(w(1), Right, -5000, AREA, G));
+        assert_eq!(rects(&t)[0].1.w, MIN_TILE);
+        assert!(t.resize(w(1), Right, 5000, AREA, G));
+        assert_eq!(rects(&t)[1].1.w, MIN_TILE);
+    }
+
+    #[test]
+    fn resize_at_screen_edge_is_noop() {
+        let mut t = build(&[(1, None), (2, Some((1, Right)))]);
+        assert!(!t.resize(w(1), Left, 32, AREA, G));
+        assert!(!t.resize(w(1), Up, 32, AREA, G));
+    }
+
+    #[test]
+    fn resize_uses_nearest_matching_split() {
+        // Row[1, Col[2,3]]: growing 3 Left moves the Row boundary.
+        let mut t = build(&[(1, None), (2, Some((1, Right))), (3, Some((2, Down)))]);
+        assert!(t.resize(w(3), Left, 36, AREA, G));
+        let r = rects(&t);
+        assert_eq!((r[0].1.w, r[1].1.x, r[2].1.x), (600, 608, 608));
+    }
+
+    #[test]
+    fn boundary_hit_in_gap_and_drag() {
+        let mut t = build(&[(1, None), (2, Some((1, Right))), (3, Some((2, Down)))]);
+        assert!(
+            t.boundary_at((640, 100), AREA, G).is_some(),
+            "gap between 1 and the column"
+        );
+        assert!(
+            t.boundary_at((900, 360), AREA, G).is_some(),
+            "gap between 2 and 3"
+        );
+        assert!(t.boundary_at((300, 300), AREA, G).is_none(), "inside a tile");
+        let b = t.boundary_at((640, 100), AREA, G).unwrap();
+        assert_eq!(b.axis(), Axis::Row);
+        t.drag_boundary(b, (404, 100), AREA, G);
+        let r = rects(&t);
+        assert_eq!((r[0].1.w, r[1].1.x), (400, 408));
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn swap_windows_swaps_positions() {
+        let mut t = build(&[(1, None), (2, Some((1, Right))), (3, Some((2, Down)))]);
+        t.swap_windows(w(1), w(3));
+        assert_eq!(t.describe(), "Row[3,Col[2,1]]");
+        t.check().unwrap();
     }
 }

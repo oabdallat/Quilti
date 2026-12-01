@@ -61,6 +61,23 @@ pub struct Quilti {
     pub shell: crate::shell::Shell,
     /// Compositor key bindings, checked before keys reach clients.
     pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
+    /// Resize/swap keyboard mode.
+    pub mode: crate::input::KeyMode,
+    /// Key presses we intercepted (their releases are swallowed too).
+    pub keys: crate::input::KeyTracker,
+    /// Where a dragged tile would land, drawn as a translucent preview.
+    pub drop_preview: Option<quilti_layout::Rect>,
+    /// Draw the accent border around the focused window.
+    pub active_hint: bool,
+    /// Running nested in another desktop (main modifier is Alt).
+    pub nested: bool,
+    /// Configured terminal (Super+T); `None` = first of foot/konsole/alacritty.
+    pub terminal: Option<String>,
+    /// Active hint colour (premultiplied RGBA).
+    pub accent: [f32; 4],
+    /// Draw title bars for apps that ask for server-side decorations.
+    pub title_bars: bool,
+    pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
 }
 
 impl Quilti {
@@ -78,6 +95,8 @@ impl Quilti {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let xdg_decoration_state =
+            smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -106,6 +125,15 @@ impl Quilti {
             backend: None,
             shell: Default::default(),
             bindings: crate::input::default_bindings(false),
+            mode: Default::default(),
+            keys: Default::default(),
+            drop_preview: None,
+            active_hint: true,
+            nested: false,
+            terminal: None,
+            accent: crate::render::elements::ACCENT,
+            title_bars: true,
+            _xdg_decoration_state: xdg_decoration_state,
         })
     }
 

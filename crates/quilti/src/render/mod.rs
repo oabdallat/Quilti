@@ -1,0 +1,209 @@
+//! Rendering, generic over the renderer so GLES (winit/udev) and Pixman
+//! (headless) share one code path.
+
+use std::time::Duration;
+
+use smithay::{
+    backend::renderer::{ExportMem, ImportAll, ImportMem, Renderer, Texture, damage::OutputDamageTracker},
+    output::Output,
+    utils::{Physical, Rectangle},
+};
+
+pub mod elements;
+pub mod text;
+
+use elements::*;
+pub use elements::{DecorCache, QuiltiElement};
+
+use crate::state::Quilti;
+
+pub const CLEAR_COLOR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
+
+/// Draws `output` into `framebuffer`. Returns whether anything changed.
+///
+/// Elements are built window by window from the top, so each window's
+/// decorations sit directly above it and below the windows stacked over it.
+pub fn render_output<R>(
+    state: &Quilti,
+    decor: &mut DecorCache,
+    output: &Output,
+    renderer: &mut R,
+    framebuffer: &mut R::Framebuffer<'_>,
+    damage_tracker: &mut OutputDamageTracker,
+    age: usize,
+) -> anyhow::Result<bool>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Texture + Send + 'static,
+{
+    let elements = build_elements(state, decor, output, renderer);
+    let result = damage_tracker
+        .render_output(renderer, framebuffer, age, &elements, CLEAR_COLOR)
+        .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
+    Ok(result.damage.is_some())
+}
+
+fn build_elements<R>(
+    state: &Quilti,
+    decor: &mut DecorCache,
+    output: &Output,
+    renderer: &mut R,
+) -> Vec<QuiltiElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Texture + Send + 'static,
+{
+    use quilti_layout::{Layer, TAB_BAR_HEIGHT};
+    let mut out: Vec<QuiltiElement<R>> = Vec::new();
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return out;
+    };
+    let scale = output.current_scale().fractional_scale();
+    let rel = |x: i32, y: i32, w: i32, h: i32| (x - out_geo.loc.x, y - out_geo.loc.y, w, h);
+    decor.begin();
+
+    if let Some(r) = state.drop_preview {
+        let a = state.accent;
+        let c = [a[0] * 0.3, a[1] * 0.3, a[2] * 0.3, 0.3]; // premultiplied
+        out.push(decor.solid((0, 0), rel(r.x, r.y, r.w, r.h), c).into());
+    }
+
+    let ws = state.ws_ref();
+    let placements = ws.placements();
+    let stacks = ws.stacks();
+    let windows: Vec<_> = state.space.elements().cloned().collect();
+    for window in windows.iter().rev() {
+        let Some(id) = Quilti::window_id(window) else {
+            continue;
+        };
+        let Some(p) = placements.iter().find(|p| p.id == id) else {
+            continue;
+        };
+        let r = p.rect;
+        let key = id.0;
+        // Active hint: a 3 px accent border just inside the window's tile.
+        if p.focused && state.active_hint && p.layer != Layer::Fullscreen {
+            let hw = HINT_WIDTH;
+            for (i, (x, y, w, h)) in [
+                (r.x, r.y, r.w, hw),
+                (r.x, r.bottom() - hw, r.w, hw),
+                (r.x, r.y, hw, r.h),
+                (r.right() - hw, r.y, hw, r.h),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                out.push(
+                    decor
+                        .solid((key, 1 + i as u32), rel(x, y, w, h), state.accent)
+                        .into(),
+                );
+            }
+        }
+        let (title, _) = Quilti::window_title_and_app_id(window);
+        if let Some(stack) = stacks.iter().find(|s| s.windows.get(s.active) == Some(&id)) {
+            // Tab bar: one tab per window, the active one highlighted.
+            let b = stack.bar;
+            let n = stack.windows.len() as i32;
+            for (i, tab_id) in stack.windows.iter().enumerate() {
+                let x0 = b.x + b.w * i as i32 / n;
+                let x1 = b.x + b.w * (i as i32 + 1) / n;
+                let active = i == stack.active;
+                let tab_title = state
+                    .window_by_id(*tab_id)
+                    .map(|w| Quilti::window_title_and_app_id(&w).0)
+                    .unwrap_or_default();
+                let rgb = if active && p.focused {
+                    TEXT_FOCUSED
+                } else {
+                    TEXT_UNFOCUSED
+                };
+                if let Some(t) = decor.text(
+                    renderer,
+                    &tab_title,
+                    rel(x0 + 10, b.y, (x1 - x0 - 20).max(1), b.h),
+                    rgb,
+                ) {
+                    out.push(t.into());
+                }
+                let bg = if active { TAB_ACTIVE } else { TAB_INACTIVE };
+                out.push(
+                    decor
+                        .solid((key, 10 + i as u32), rel(x0, b.y, x1 - x0 - 1, b.h), bg)
+                        .into(),
+                );
+            }
+        } else if state.has_title_bar(id, p.layer) {
+            let rgb = if p.focused { TEXT_FOCUSED } else { TEXT_UNFOCUSED };
+            let h = TAB_BAR_HEIGHT;
+            if let Some(t) = decor.text(renderer, "×", rel(r.right() - h + 8, r.y, h - 8, h), rgb) {
+                out.push(t.into());
+            }
+            if let Some(t) = decor.text(
+                renderer,
+                &title,
+                rel(r.x + 10, r.y, (r.w - h - 20).max(1), h),
+                rgb,
+            ) {
+                out.push(t.into());
+            }
+            let bg = if p.focused { BAR_FOCUSED } else { BAR_UNFOCUSED };
+            out.push(decor.solid((key, 5), rel(r.x, r.y, r.w, h), bg).into());
+        }
+        if let Some(loc) = state.space.element_location(window) {
+            let loc = (loc - out_geo.loc).to_physical_precise_round(scale);
+            let surfaces: Vec<QuiltiElement<R>> =
+                smithay::backend::renderer::element::AsRenderElements::render_elements(
+                    window,
+                    renderer,
+                    loc,
+                    scale.into(),
+                    1.0,
+                );
+            out.extend(surfaces);
+        }
+    }
+    decor.end();
+    out
+}
+
+/// Tells clients on `output` that now is a good time to draw their next frame.
+pub fn send_frames(state: &Quilti, output: &Output) {
+    let now = state.start_time.elapsed();
+    for window in state.space.elements() {
+        window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+}
+
+/// Reads back `region` of the bound framebuffer as tightly packed RGBA8.
+pub fn read_rgba<R>(
+    renderer: &mut R,
+    framebuffer: &R::Framebuffer<'_>,
+    region: Rectangle<i32, Physical>,
+) -> anyhow::Result<Vec<u8>>
+where
+    R: Renderer + ExportMem,
+{
+    use smithay::backend::allocator::Fourcc;
+    let buffer_region = Rectangle::new(
+        (region.loc.x, region.loc.y).into(),
+        (region.size.w, region.size.h).into(),
+    );
+    // Abgr8888 is R,G,B,A in memory order on little-endian.
+    let mapping = renderer
+        .copy_framebuffer(framebuffer, buffer_region, Fourcc::Abgr8888)
+        .map_err(|e| anyhow::anyhow!("copy_framebuffer: {e:?}"))?;
+    let bytes = renderer
+        .map_texture(&mapping)
+        .map_err(|e| anyhow::anyhow!("map_texture: {e:?}"))?;
+    Ok(bytes.to_vec())
+}
+
+pub fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}

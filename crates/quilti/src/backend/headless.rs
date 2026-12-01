@@ -23,6 +23,7 @@ pub struct Headless {
     image: pixman::Image<'static, 'static>,
     output: Output,
     damage_tracker: OutputDamageTracker,
+    decor: render::DecorCache,
     size: (i32, i32),
 }
 
@@ -61,6 +62,7 @@ pub fn init(state: &mut Quilti, size: (i32, i32)) -> anyhow::Result<()> {
         output,
         damage_tracker,
         size,
+        decor: render::DecorCache::new(),
     })));
 
     state
@@ -96,6 +98,7 @@ impl Headless {
             .map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
         render::render_output(
             state,
+            &mut self.decor,
             &self.output,
             &mut self.renderer,
             &mut fb,

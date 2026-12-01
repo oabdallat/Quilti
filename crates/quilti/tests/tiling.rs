@@ -187,3 +187,21 @@ fn window_without_buffer_does_not_steal_focus_or_space() {
     assert_eq!(by_app(&w, "a")["focused"], true);
     assert_eq!(rect(by_app(&w, "a")), (0, 0, 1280, 720));
 }
+
+#[test]
+fn reload_applies_gaps_and_reports_errors() {
+    let mut s = Session::start();
+    open(&mut s, &["a", "b"]);
+    s.write_config("[general]\ngaps = [\n");
+    let reply = s.ipc(serde_json::json!({"cmd": "reload"}));
+    let msg = reply["error"]["message"].as_str().unwrap_or_default().to_string();
+    assert!(msg.contains("line"), "reload error: {reply}");
+    s.write_config("[general]\ngaps = [10, 20]\n");
+    assert_eq!(
+        s.ipc(serde_json::json!({"cmd": "reload"})),
+        serde_json::json!("ok")
+    );
+    let w = s.wait_settled(2);
+    assert_eq!(rect(by_app(&w, "a")), (10, 10, 620, 700));
+    assert_eq!(rect(by_app(&w, "b")), (650, 10, 620, 700));
+}

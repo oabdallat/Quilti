@@ -57,6 +57,8 @@ impl Session {
             .args(["--backend", "headless"])
             .args(args)
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            // Never read the developer's real config.
+            .env("XDG_CONFIG_HOME", runtime_dir.path().join("config"))
             .env_remove("WAYLAND_DISPLAY")
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
@@ -184,6 +186,47 @@ impl Session {
     pub fn action(&self, name: &str) {
         let reply = self.ipc(serde_json::json!({"cmd": "action", "action": name}));
         assert_eq!(reply, serde_json::json!("ok"), "action {name}");
+    }
+
+    /// Synthetic input (needs the `test-hooks` feature).
+    pub fn input(&self, events: Value) {
+        let reply = self.ipc(serde_json::json!({"cmd": "test_input", "events": events}));
+        assert_eq!(reply, serde_json::json!("ok"), "test_input {events}");
+    }
+
+    /// Moves the pointer to `from`, presses the left button, moves to `to` in
+    /// a few steps, releases.
+    pub fn drag(&self, from: (i32, i32), to: (i32, i32)) {
+        let mut events = vec![
+            serde_json::json!({"pointer_move": {"x": from.0, "y": from.1}}),
+            serde_json::json!({"button": {"button": 0x110, "pressed": true}}),
+        ];
+        for i in 1..=4 {
+            let x = from.0 + (to.0 - from.0) * i / 4;
+            let y = from.1 + (to.1 - from.1) * i / 4;
+            events.push(serde_json::json!({"pointer_move": {"x": x, "y": y}}));
+        }
+        events.push(serde_json::json!({"button": {"button": 0x110, "pressed": false}}));
+        self.input(Value::Array(events));
+    }
+
+    pub fn click(&self, at: (i32, i32)) {
+        self.drag(at, at);
+    }
+
+    /// Presses and releases a key, e.g. `key("Left", &[])` or `key("x", &["super"])`.
+    pub fn key(&self, keysym: &str, mods: &[&str]) {
+        self.input(serde_json::json!([
+            {"key": {"keysym": keysym, "pressed": true, "mods": mods}},
+            {"key": {"keysym": keysym, "pressed": false, "mods": mods}},
+        ]));
+    }
+
+    /// Writes `config.toml` where this session's Quilti reads it.
+    pub fn write_config(&self, text: &str) {
+        let dir = self.runtime_dir.path().join("config/quilti");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
     }
 
     pub fn tree(&self) -> Value {

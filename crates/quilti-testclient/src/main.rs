@@ -16,7 +16,8 @@ use smithay_client_toolkit::{
     shell::{
         WaylandSurface,
         xdg::{
-            XdgShell,
+            XdgPositioner, XdgShell, XdgSurface,
+            popup::{Popup, PopupConfigure, PopupHandler},
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
@@ -41,6 +42,8 @@ struct Args {
     show_after: Option<Duration>,
     fullscreen: bool,
     maximized: bool,
+    ssd: bool,
+    popup: bool,
 }
 
 fn parse_args() -> Args {
@@ -56,6 +59,8 @@ fn parse_args() -> Args {
         show_after: None,
         fullscreen: false,
         maximized: false,
+        ssd: false,
+        popup: false,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -77,6 +82,8 @@ fn parse_args() -> Args {
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
             "--fullscreen" => a.fullscreen = true,
+            "--ssd" => a.ssd = true,
+            "--popup" => a.popup = true,
             "--maximized" => a.maximized = true,
             "--exit-after-ms" => {
                 a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
@@ -110,11 +117,13 @@ fn main() {
     let xdg = XdgShell::bind(&globals, &qh).expect("xdg_wm_base");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
 
-    let window = xdg.create_window(
-        compositor.create_surface(&qh),
-        WindowDecorations::RequestServer,
-        &qh,
-    );
+    // Client-side by default so tests see exact tile rects; --ssd asks for title bars.
+    let decorations = if args.ssd {
+        WindowDecorations::RequestServer
+    } else {
+        WindowDecorations::ClientOnly
+    };
+    let window = xdg.create_window(compositor.create_surface(&qh), decorations, &qh);
     window.set_title(args.title.clone());
     window.set_app_id(args.app_id.clone());
     window.set_min_size(args.min);
@@ -135,6 +144,9 @@ fn main() {
         shm,
         pool,
         window,
+        compositor,
+        xdg,
+        popup: None,
         size: (400, 300),
         args: args.clone(),
         exit: false,
@@ -175,6 +187,9 @@ struct App {
     shm: Shm,
     pool: SlotPool,
     window: Window,
+    compositor: CompositorState,
+    xdg: XdgShell,
+    popup: Option<Popup>,
     size: (u32, u32),
     args: Args,
     exit: bool,
@@ -217,7 +232,7 @@ impl WindowHandler for App {
     fn configure(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &Window,
         configure: WindowConfigure,
         _serial: u32,
@@ -245,6 +260,49 @@ impl WindowHandler for App {
             }})
         );
         self.draw();
+        if self.args.popup && self.popup.is_none() {
+            self.open_popup(qh);
+        }
+    }
+}
+
+impl App {
+    fn open_popup(&mut self, qh: &QueueHandle<Self>) {
+        let Ok(positioner) = XdgPositioner::new(&self.xdg) else {
+            return;
+        };
+        positioner.set_size(100, 100);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        if let Ok(popup) = Popup::new(
+            self.window.xdg_surface(),
+            &positioner,
+            qh,
+            &self.compositor,
+            &self.xdg,
+        ) {
+            popup.wl_surface().commit();
+            self.popup = Some(popup);
+        }
+    }
+}
+
+impl PopupHandler for App {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _config: PopupConfigure) {
+        let Ok((buffer, canvas)) = self.pool.create_buffer(100, 100, 400, wl_shm::Format::Argb8888) else {
+            return;
+        };
+        for chunk in canvas.as_chunks_mut::<4>().0 {
+            *chunk = 0xffff_ff00u32.to_le_bytes();
+        }
+        if buffer.attach_to(popup.wl_surface()).is_ok() {
+            popup.wl_surface().damage_buffer(0, 0, 100, 100);
+            popup.wl_surface().commit();
+        }
+        println!("{}", serde_json::json!({"popup": "configured"}));
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Popup) {
+        self.popup = None;
     }
 }
 
