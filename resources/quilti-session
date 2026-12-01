@@ -1,0 +1,22 @@
+#!/bin/sh
+# Login-session launcher for Quilti. Plasma Login Manager runs this when you
+# pick "Quilti"; you can also run it from a text console (TTY).
+#
+# KDE apps should feel at home: Qt uses the KDE platform theme (Breeze, KDE
+# file dialogs through xdg-desktop-portal-kde).
+
+export XDG_CURRENT_DESKTOP=Quilti:KDE
+export XDG_SESSION_DESKTOP=quilti
+export XDG_SESSION_TYPE=wayland
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_QPA_PLATFORMTHEME=kde
+export MOZ_ENABLE_WAYLAND=1
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+QUILTI="$(dirname "$0")/quilti"
+[ -x "$QUILTI" ] || QUILTI=quilti
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    exec dbus-run-session -- "$QUILTI" --session "$@"
+fi
+exec "$QUILTI" --session "$@"
