@@ -1,6 +1,7 @@
 mod backend;
 mod bindings;
 mod cli;
+mod config;
 mod grabs;
 mod handlers;
 mod input;
@@ -44,16 +45,28 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
     let mut event_loop: EventLoop<'static, Quilti> = EventLoop::try_new()?;
     let display: Display<Quilti> = Display::new()?;
     let mut state = Quilti::new(&mut event_loop, display, socket.as_deref())?;
+    let mut autostart = Vec::new();
 
     match backend {
         cli::BackendKind::Headless => backend::headless::init(&mut state, (1280, 720))?,
         cli::BackendKind::Winit => backend::winit::init(&mut state)?,
     }
 
+    match config::Config::load() {
+        Ok((cfg, warnings)) => {
+            warnings.iter().for_each(|w| tracing::warn!("config: {w}"));
+            state.apply_config(&cfg);
+            autostart = cfg.autostart;
+        }
+        Err(e) => tracing::error!("{e}; using defaults"),
+    }
     tracing::info!(socket = ?state.socket_name, "listening");
     let ipc_path = ipc::init(&mut state)?;
     // SAFETY: single-threaded at this point; children inherit our socket name.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
+    for cmd in autostart {
+        spawn(&cmd);
+    }
     if let Some(cmd) = command {
         spawn(&cmd);
     }

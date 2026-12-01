@@ -63,9 +63,8 @@ where
     decor.begin();
 
     if let Some(r) = state.drop_preview {
-        let mut c = ACCENT;
-        c[3] = 0.3;
-        c = [c[0] * 0.3, c[1] * 0.3, c[2] * 0.3, 0.3]; // premultiplied
+        let a = state.accent;
+        let c = [a[0] * 0.3, a[1] * 0.3, a[2] * 0.3, 0.3]; // premultiplied
         out.push(decor.solid((0, 0), rel(r.x, r.y, r.w, r.h), c).into());
     }
 
@@ -94,7 +93,11 @@ where
             .into_iter()
             .enumerate()
             {
-                out.push(decor.solid((key, 1 + i as u32), rel(x, y, w, h), ACCENT).into());
+                out.push(
+                    decor
+                        .solid((key, 1 + i as u32), rel(x, y, w, h), state.accent)
+                        .into(),
+                );
             }
         }
         let (title, _) = Quilti::window_title_and_app_id(window);

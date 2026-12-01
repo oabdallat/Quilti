@@ -69,6 +69,12 @@ pub struct Quilti {
     pub active_hint: bool,
     /// Running nested in another desktop (main modifier is Alt).
     pub nested: bool,
+    /// Configured terminal (Super+T); `None` = first of foot/konsole/alacritty.
+    pub terminal: Option<String>,
+    /// Active hint colour (premultiplied RGBA).
+    pub accent: [f32; 4],
+    /// Draw title bars for apps that ask for server-side decorations.
+    pub title_bars: bool,
     pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
 }
 
@@ -121,6 +127,9 @@ impl Quilti {
             drop_preview: None,
             active_hint: true,
             nested: false,
+            terminal: None,
+            accent: crate::render::elements::ACCENT,
+            title_bars: true,
             _xdg_decoration_state: xdg_decoration_state,
         })
     }

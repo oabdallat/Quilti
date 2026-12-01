@@ -10,6 +10,13 @@ use crate::state::Quilti;
 
 impl Quilti {
     fn set_server_side(&mut self, toplevel: &ToplevelSurface) {
+        if !self.title_bars {
+            toplevel.with_pending_state(|s| s.decoration_mode = Some(Mode::ClientSide));
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
+            return;
+        }
         toplevel.with_pending_state(|s| s.decoration_mode = Some(Mode::ServerSide));
         if let Some(id) = self
             .window_for_surface(toplevel.wl_surface())

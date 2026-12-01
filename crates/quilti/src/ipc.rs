@@ -25,6 +25,7 @@ use crate::state::Quilti;
 pub enum Request {
     GetWindows,
     GetTree,
+    Reload,
     Action {
         action: String,
     },
@@ -190,6 +191,10 @@ impl Quilti {
         match req {
             Request::GetWindows => Reply::Windows(self.window_infos()),
             Request::GetTree => Reply::Tree(self.tree_info()),
+            Request::Reload => match self.reload_config() {
+                Ok(_) => Reply::Ok,
+                Err(message) => Reply::Error { message },
+            },
             Request::Action { action } => match crate::input::Action::parse(&action) {
                 Some(a) => {
                     self.do_action(a);

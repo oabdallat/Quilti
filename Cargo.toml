@@ -17,6 +17,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.18"
 tempfile = "3"
 libc = "0.2"
+toml = "1"
 calloop = { version = "0.14.5", features = ["signals"] }
 
 [workspace.dependencies.smithay]

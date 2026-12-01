@@ -57,6 +57,8 @@ impl Session {
             .args(["--backend", "headless"])
             .args(args)
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            // Never read the developer's real config.
+            .env("XDG_CONFIG_HOME", runtime_dir.path().join("config"))
             .env_remove("WAYLAND_DISPLAY")
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
@@ -218,6 +220,13 @@ impl Session {
             {"key": {"keysym": keysym, "pressed": true, "mods": mods}},
             {"key": {"keysym": keysym, "pressed": false, "mods": mods}},
         ]));
+    }
+
+    /// Writes `config.toml` where this session's Quilti reads it.
+    pub fn write_config(&self, text: &str) {
+        let dir = self.runtime_dir.path().join("config/quilti");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
     }
 
     pub fn tree(&self) -> Value {

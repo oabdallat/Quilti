@@ -30,6 +30,8 @@ pub enum DecorHit {
 /// Something the compositor does in response to a key binding or IPC request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Run a shell command.
+    Spawn(String),
     Terminal,
     Quit,
     Focus(Direction),
@@ -91,6 +93,9 @@ impl Action {
             "down" => Some(Direction::Down),
             _ => None,
         };
+        if let Some(cmd) = name.strip_prefix("spawn ") {
+            return Some(Action::Spawn(cmd.trim().to_string()));
+        }
         Some(match name {
             "terminal" => Action::Terminal,
             "quit" => Action::Quit,
@@ -512,7 +517,8 @@ impl Quilti {
         let desktop = &mut self.shell.desktop;
         let ws = desktop.current();
         match action {
-            Action::Terminal => crate::spawn(&terminal_command()),
+            Action::Spawn(cmd) => crate::spawn(&cmd),
+            Action::Terminal => crate::spawn(&self.terminal.clone().unwrap_or_else(terminal_command)),
             Action::Quit => self.loop_signal.stop(),
             Action::Focus(d) => {
                 ws.focus_dir(d);
