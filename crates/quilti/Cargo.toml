@@ -26,3 +26,5 @@ features = ["wayland_frontend", "desktop", "backend_winit", "renderer_gl", "rend
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+png.workspace = true

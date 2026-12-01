@@ -1,1 +1,259 @@
-fn main() {}
+//! Minimal xdg-shell client for Quilti's integration tests.
+//!
+//! Draws a solid colour at whatever size the compositor configures and prints one
+//! JSON line per configure to stdout.
+
+use std::{num::NonZeroU32, time::Duration};
+
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    reexports::{calloop::EventLoop, calloop_wayland_source::WaylandSource},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    shell::{
+        WaylandSurface,
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use wayland_client::{
+    Connection, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_output, wl_shm, wl_surface},
+};
+
+#[derive(Debug, Clone)]
+struct Args {
+    app_id: String,
+    title: String,
+    color: u32,
+    min: Option<(u32, u32)>,
+    max: Option<(u32, u32)>,
+    no_buffer: bool,
+    exit_after: Option<Duration>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        app_id: "quilti-testclient".into(),
+        title: "quilti test".into(),
+        color: 0xff0000,
+        min: None,
+        max: None,
+        no_buffer: false,
+        exit_after: None,
+    };
+    let mut it = std::env::args().skip(1);
+    let size = |s: Option<String>| -> Option<(u32, u32)> {
+        let s = s?;
+        let (w, h) = s.split_once(',')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--app-id" => a.app_id = it.next().unwrap_or_default(),
+            "--title" => a.title = it.next().unwrap_or_default(),
+            "--color" => {
+                a.color = it
+                    .next()
+                    .and_then(|c| u32::from_str_radix(&c, 16).ok())
+                    .unwrap_or(a.color)
+            }
+            "--min" => a.min = size(it.next()),
+            "--max" => a.max = size(it.next()),
+            "--no-buffer" => a.no_buffer = true,
+            "--exit-after-ms" => {
+                a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+            }
+            other => {
+                eprintln!("quilti-testclient: unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    a
+}
+
+fn main() {
+    let args = parse_args();
+    let conn = Connection::connect_to_env().expect("connect to compositor");
+    let (globals, queue) = registry_queue_init(&conn).expect("registry");
+    let qh = queue.handle();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
+    WaylandSource::new(conn.clone(), queue)
+        .insert(event_loop.handle())
+        .expect("wayland source");
+
+    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+    let xdg = XdgShell::bind(&globals, &qh).expect("xdg_wm_base");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+
+    let window = xdg.create_window(
+        compositor.create_surface(&qh),
+        WindowDecorations::RequestServer,
+        &qh,
+    );
+    window.set_title(args.title.clone());
+    window.set_app_id(args.app_id.clone());
+    window.set_min_size(args.min);
+    window.set_max_size(args.max);
+    window.commit();
+
+    let pool = SlotPool::new(400 * 300 * 4, &shm).expect("shm pool");
+    let mut app = App {
+        registry: RegistryState::new(&globals),
+        output: OutputState::new(&globals, &qh),
+        shm,
+        pool,
+        window,
+        size: (400, 300),
+        args: args.clone(),
+        exit: false,
+    };
+
+    let start = std::time::Instant::now();
+    while !app.exit {
+        event_loop
+            .dispatch(Duration::from_millis(16), &mut app)
+            .expect("dispatch");
+        if args.exit_after.is_some_and(|d| start.elapsed() >= d) {
+            break;
+        }
+    }
+}
+
+struct App {
+    registry: RegistryState,
+    output: OutputState,
+    shm: Shm,
+    pool: SlotPool,
+    window: Window,
+    size: (u32, u32),
+    args: Args,
+    exit: bool,
+}
+
+impl App {
+    fn draw(&mut self) {
+        if self.args.no_buffer {
+            return;
+        }
+        let (w, h) = self.size;
+        let stride = w as i32 * 4;
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+        else {
+            eprintln!("quilti-testclient: buffer allocation failed");
+            return;
+        };
+        let px = (0xff00_0000 | self.args.color).to_le_bytes();
+        for chunk in canvas.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
+        }
+        let surface = self.window.wl_surface();
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        if buffer.attach_to(surface).is_ok() {
+            self.window.commit();
+        }
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        println!("{}", serde_json::json!({"close": true}));
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        let w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(400);
+        let h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(300);
+        self.size = (w, h);
+        println!(
+            "{}",
+            serde_json::json!({"configure": {
+                "w": w, "h": h,
+                "activated": configure.state.contains(WindowState::ACTIVATED),
+                "maximized": configure.state.contains(WindowState::MAXIMIZED),
+                "fullscreen": configure.state.contains(WindowState::FULLSCREEN),
+                "tiled": configure.state.intersects(WindowState::TILED),
+            }})
+        );
+        self.draw();
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_registry!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState];
+}
+
+smithay_client_toolkit::delegate_dispatch2!(App);

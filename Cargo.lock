@@ -958,6 +958,11 @@ version = "0.1.0"
 [[package]]
 name = "quilti-testclient"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "smithay-client-toolkit",
+ "wayland-client",
+]
 
 [[package]]
 name = "quote"

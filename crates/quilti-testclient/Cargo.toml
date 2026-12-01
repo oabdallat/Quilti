@@ -6,3 +6,8 @@ license.workspace = true
 version.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+wayland-client = "0.31"
+serde_json.workspace = true
