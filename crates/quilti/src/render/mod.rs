@@ -43,7 +43,7 @@ where
     Ok(result.damage.is_some())
 }
 
-fn build_elements<R>(
+pub fn build_elements<R>(
     state: &Quilti,
     decor: &mut DecorCache,
     output: &Output,

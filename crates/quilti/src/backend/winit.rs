@@ -22,7 +22,7 @@ pub struct Winit {
 }
 
 pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
-    let (backend, winit_loop) =
+    let (mut backend, winit_loop) =
         winit::init::<GlesRenderer>().map_err(|e| anyhow::anyhow!("winit init: {e:?}"))?;
     let mode = Mode {
         size: backend.window_size(),
@@ -48,6 +48,8 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
     state.nested = !nested_super;
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
+    let formats = smithay::backend::renderer::ImportDma::dmabuf_formats(backend.renderer());
+    state.enable_dmabuf(formats);
     state.output_changed();
     state.backend = Some(Backend::Winit(Box::new(Winit {
         backend,
@@ -96,6 +98,10 @@ impl Quilti {
 }
 
 impl Winit {
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.backend.renderer()
+    }
+
     fn render(&mut self, state: &Quilti) -> anyhow::Result<()> {
         let age = self.backend.buffer_age().unwrap_or(0);
         {

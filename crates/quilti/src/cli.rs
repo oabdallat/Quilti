@@ -4,6 +4,8 @@
 pub enum BackendKind {
     Winit,
     Headless,
+    /// The real session on the GPU (DRM/KMS).
+    Udev,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -12,12 +14,15 @@ pub enum Command {
         backend: BackendKind,
         command: Option<String>,
         socket: Option<String>,
+        /// Started as a login session: DRM backend, journald logging.
+        session: bool,
     },
     Msg(String),
     Help,
 }
 
-pub const USAGE: &str = "usage: quilti [--backend winit|headless] [--socket NAME] [-c COMMAND]
+pub const USAGE: &str =
+    "usage: quilti [--backend winit|headless|udev] [--session] [--socket NAME] [-c COMMAND]
        quilti msg '<json request>'";
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -25,6 +30,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut backend = BackendKind::Winit;
     let mut command = None;
     let mut socket = None;
+    let mut session = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "msg" => {
@@ -35,8 +41,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 backend = match args.next().as_deref() {
                     Some("winit") => BackendKind::Winit,
                     Some("headless") => BackendKind::Headless,
+                    Some("udev") => BackendKind::Udev,
                     other => return Err(format!("unknown backend {other:?}")),
                 }
+            }
+            "--session" => {
+                session = true;
+                backend = BackendKind::Udev;
             }
             "-c" | "--command" => command = Some(args.next().ok_or("-c needs a command")?),
             "--socket" => socket = Some(args.next().ok_or("--socket needs a name")?),
@@ -48,6 +59,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         backend,
         command,
         socket,
+        session,
     })
 }
 
@@ -66,7 +78,8 @@ mod tests {
             Ok(Command::Run {
                 backend: BackendKind::Winit,
                 command: None,
-                socket: None
+                socket: None,
+                session: false
             })
         );
     }
@@ -78,7 +91,21 @@ mod tests {
             Ok(Command::Run {
                 backend: BackendKind::Headless,
                 command: None,
-                socket: Some("q1".into())
+                socket: Some("q1".into()),
+                session: false
+            })
+        );
+    }
+
+    #[test]
+    fn session_flag_uses_udev() {
+        assert_eq!(
+            p("--session"),
+            Ok(Command::Run {
+                backend: BackendKind::Udev,
+                command: None,
+                socket: None,
+                session: true
             })
         );
     }

@@ -78,6 +78,8 @@ pub struct Quilti {
     /// Draw title bars for apps that ask for server-side decorations.
     pub title_bars: bool,
     pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
+    pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
 }
 
 impl Quilti {
@@ -134,6 +136,8 @@ impl Quilti {
             accent: crate::render::elements::ACCENT,
             title_bars: true,
             _xdg_decoration_state: xdg_decoration_state,
+            dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
+            dmabuf_global: None,
         })
     }
 
