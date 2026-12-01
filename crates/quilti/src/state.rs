@@ -85,6 +85,9 @@ pub struct Quilti {
     pub layer_shell_state: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
     /// A layer surface the user clicked (keyboard `OnDemand`), e.g. a bar's search box.
     pub layer_focus: Option<WlSurface>,
+    pub session_lock_state: smithay::wayland::session_lock::SessionLockManagerState,
+    /// Screen lock: while locked only the locker is drawn and gets input.
+    pub lock: crate::handlers::session_lock::LockState,
 }
 
 impl Quilti {
@@ -106,6 +109,8 @@ impl Quilti {
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
         let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
+        let session_lock_state =
+            smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -148,6 +153,8 @@ impl Quilti {
             protocols,
             layer_shell_state,
             layer_focus: None,
+            session_lock_state,
+            lock: Default::default(),
         })
     }
 
@@ -204,6 +211,18 @@ impl Quilti {
     /// then bottom and background layers.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         use smithay::wayland::shell::wlr_layer::Layer;
+        if self.is_locked() {
+            let output = self.space.output_under(pos).next()?;
+            let origin = self.space.output_geometry(output)?.loc.to_f64();
+            let surface = self.lock_surface(output)?;
+            return smithay::desktop::utils::under_from_surface_tree(
+                &surface,
+                pos - origin,
+                (0, 0),
+                WindowSurfaceType::ALL,
+            )
+            .map(|(s, p)| (s, p.to_f64() + origin));
+        }
         self.layer_surface_under(pos, self.upper_layers())
             .or_else(|| {
                 self.space.element_under(pos).and_then(|(window, location)| {

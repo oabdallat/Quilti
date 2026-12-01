@@ -361,7 +361,8 @@ impl Quilti {
             .iter()
             .find(|(b, _)| b.matches(mods, sym))
             .map(|(_, a)| a.clone());
-        if !pressed {
+        if !pressed || self.is_locked() {
+            // While locked every key goes to the locker (VT keys are handled earlier).
             return None;
         }
         // A focused remote desktop or VM asked for every key; only quitting stays ours.
@@ -489,6 +490,9 @@ impl Quilti {
         use crate::grabs::GrabKind;
         const BTN_LEFT: u32 = 0x110;
         const BTN_RIGHT: u32 = 0x111;
+        if self.is_locked() {
+            return None;
+        }
         if self.layer_click((p.0 as f64, p.1 as f64).into()) {
             return None;
         }

@@ -7,6 +7,7 @@ mod decoration;
 mod dmabuf;
 mod layer_shell;
 pub mod protocols;
+pub mod session_lock;
 mod xdg_shell;
 
 use smithay::{

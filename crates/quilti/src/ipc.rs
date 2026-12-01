@@ -75,6 +75,8 @@ pub struct TreeInfo {
     pub placements: Vec<PlacementInfo>,
     /// `window:<id>`, `layer:<namespace>` or null.
     pub keyboard_focus: Option<String>,
+    /// A screen locker holds the session.
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +270,9 @@ impl Quilti {
             .get_keyboard()
             .and_then(|k| k.current_focus())
             .and_then(|s| {
+                if self.is_lock_surface(&s) {
+                    return Some("lock".to_string());
+                }
                 self.layer_namespace(&s)
                     .map(|n| format!("layer:{n}"))
                     .or_else(|| {
@@ -280,6 +285,7 @@ impl Quilti {
                     })
             });
         TreeInfo {
+            locked: self.is_locked(),
             keyboard_focus,
             workspace: self.shell.desktop.active() + 1,
             tiling: ws.tiling(),

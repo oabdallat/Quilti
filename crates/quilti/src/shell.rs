@@ -311,11 +311,16 @@ impl Quilti {
     }
 
     fn sync_keyboard_focus(&mut self) {
-        let target = self.layer_keyboard_target().or_else(|| {
-            self.ws_ref()
-                .focused()
-                .and_then(|id| self.window_by_id(id))
-                .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+        let lock = self
+            .is_locked()
+            .then(|| self.primary_output().and_then(|o| self.lock_surface(&o)));
+        let target = lock.unwrap_or_else(|| {
+            self.layer_keyboard_target().or_else(|| {
+                self.ws_ref()
+                    .focused()
+                    .and_then(|id| self.window_by_id(id))
+                    .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+            })
         });
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;

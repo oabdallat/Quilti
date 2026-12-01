@@ -61,6 +61,35 @@ where
     let scale = output.current_scale().fractional_scale();
     let rel = |x: i32, y: i32, w: i32, h: i32| (x - out_geo.loc.x, y - out_geo.loc.y, w, h);
     decor.begin();
+    if state.is_locked() {
+        // Only the locker. Behind it: black, or dark red if the locker died.
+        if let Some(surface) = state.lock_surface(output) {
+            out.extend(
+                smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+                    renderer,
+                    &surface,
+                    (0, 0),
+                    scale,
+                    1.0,
+                    smithay::backend::renderer::element::Kind::Unspecified,
+                )
+                .into_iter()
+                .map(QuiltiElement::Surface),
+            );
+        }
+        let bg = if state.lock_abandoned() {
+            [128.0 / 255.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        out.push(
+            decor
+                .solid((0, 0), (0, 0, out_geo.size.w, out_geo.size.h), bg)
+                .into(),
+        );
+        decor.end();
+        return out;
+    }
     let upper = state.upper_layers();
     layer_elements(output, renderer, upper, scale, &mut out);
 
@@ -209,6 +238,15 @@ pub fn send_frames(state: &Quilti, output: &Output) {
     let now = state.start_time.elapsed();
     for window in state.space.elements() {
         window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+    if let Some(surface) = state.lock_surface(output) {
+        smithay::desktop::utils::send_frames_surface_tree(
+            &surface,
+            output,
+            now,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
     }
     for layer in smithay::desktop::layer_map_for_output(output).layers() {
         layer.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));

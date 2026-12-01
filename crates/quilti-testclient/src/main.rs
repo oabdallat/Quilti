@@ -4,6 +4,7 @@
 //! JSON line per configure to stdout.
 
 mod layer;
+mod lock;
 
 use std::{num::NonZeroU32, time::Duration};
 
@@ -111,6 +112,11 @@ fn main() {
         let conn = Connection::connect_to_env().expect("connect to compositor");
         let (globals, queue) = registry_queue_init(&conn).expect("registry");
         return layer::run(conn, globals, queue);
+    }
+    if std::env::args().any(|a| a == "--lock") {
+        let conn = Connection::connect_to_env().expect("connect to compositor");
+        let (globals, queue) = registry_queue_init(&conn).expect("registry");
+        return lock::run(conn, globals, queue);
     }
     let args = parse_args();
     let conn = Connection::connect_to_env().expect("connect to compositor");
