@@ -46,6 +46,18 @@ pub struct DecorCache {
     texts: HashMap<(String, i32, i32, [u8; 3]), MemoryRenderBuffer>,
     text: TextRenderer,
     used: Vec<(u64, u32)>,
+    /// The scale of the output being drawn (set by `begin`).
+    scale: f64,
+}
+
+/// A logical rectangle in physical pixels, rounding the edges (not the size)
+/// so neighbouring rectangles never leave a gap or overlap.
+pub fn to_physical(rect: (i32, i32, i32, i32), scale: f64) -> (i32, i32, i32, i32) {
+    let x0 = (rect.0 as f64 * scale).round() as i32;
+    let y0 = (rect.1 as f64 * scale).round() as i32;
+    let x1 = ((rect.0 + rect.2) as f64 * scale).round() as i32;
+    let y1 = ((rect.1 + rect.3) as f64 * scale).round() as i32;
+    (x0, y0, x1 - x0, y1 - y0)
 }
 
 impl DecorCache {
@@ -55,12 +67,14 @@ impl DecorCache {
             texts: HashMap::new(),
             text: TextRenderer::load(),
             used: Vec::new(),
+            scale: 1.0,
         }
     }
 
-    /// Call once per frame before building elements.
-    pub fn begin(&mut self) {
+    /// Call once per frame before building elements, with the output's scale.
+    pub fn begin(&mut self, scale: f64) {
         self.used.clear();
+        self.scale = scale;
     }
 
     /// Call once per frame after building elements: drops buffers nobody used.
@@ -80,6 +94,7 @@ impl DecorCache {
         color: [f32; 4],
     ) -> SolidColorRenderElement {
         self.used.push(key);
+        let rect = to_physical(rect, self.scale);
         let size = (rect.2.max(0), rect.3.max(0));
         let entry = self
             .solids
@@ -104,9 +119,14 @@ impl DecorCache {
         R: Renderer + ImportMem,
         R::TextureId: Clone + Send + 'static,
     {
+        let rect = to_physical(rect, self.scale);
+        if rect.2 <= 0 || rect.3 <= 0 {
+            return None;
+        }
+        let font_px = FONT_PX * self.scale as f32;
         let key = (text.to_string(), rect.2, rect.3, rgb);
         if !self.texts.contains_key(&key) {
-            let pixels = self.text.render(text, FONT_PX, rgb, rect.2, rect.3)?;
+            let pixels = self.text.render(text, font_px, rgb, rect.2, rect.3)?;
             let buf = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
@@ -127,5 +147,20 @@ impl DecorCache {
 impl Default for DecorCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_rects_tile_without_gaps() {
+        assert_eq!(to_physical((0, 0, 640, 28), 2.0), (0, 0, 1280, 56));
+        // At 1.5 the edges round, and two neighbours share their edge exactly.
+        let a = to_physical((0, 0, 333, 10), 1.5);
+        let b = to_physical((333, 0, 333, 10), 1.5);
+        assert_eq!(a.0 + a.2, b.0);
+        assert_eq!(to_physical((10, 10, 1, 1), 1.0), (10, 10, 1, 1));
     }
 }

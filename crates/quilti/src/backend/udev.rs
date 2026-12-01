@@ -523,7 +523,11 @@ fn cursor_elements(
             );
         }
         _ => {
-            let loc = (pos.x - image.hotspot.0 as f64, pos.y - image.hotspot.1 as f64);
+            // The theme image is in physical pixels; only the position scales.
+            let loc = (
+                pos.x * scale - image.hotspot.0 as f64,
+                pos.y * scale - image.hotspot.1 as f64,
+            );
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 loc,

@@ -60,7 +60,7 @@ where
     };
     let scale = output.current_scale().fractional_scale();
     let rel = |x: i32, y: i32, w: i32, h: i32| (x - out_geo.loc.x, y - out_geo.loc.y, w, h);
-    decor.begin();
+    decor.begin(scale);
     if state.is_locked() {
         // Only the locker. Behind it: black, or dark red if the locker died.
         if let Some(surface) = state.lock_surface(output) {
@@ -243,8 +243,18 @@ fn layer_elements<R>(
 /// Tells clients on `output` that now is a good time to draw their next frame.
 pub fn send_frames(state: &Quilti, output: &Output) {
     let now = state.start_time.elapsed();
+    let scale = output.current_scale().fractional_scale();
     for window in state.space.elements() {
+        if !state.space.outputs_for_element(window).contains(output) {
+            continue;
+        }
         window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        // Fractional-scale clients render for the monitor they are on.
+        window.with_surfaces(|_, states| {
+            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
     }
     if let Some(surface) = state.lock_surface(output) {
         smithay::desktop::utils::send_frames_surface_tree(

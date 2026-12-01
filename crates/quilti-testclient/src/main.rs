@@ -336,8 +336,9 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: i32,
+        factor: i32,
     ) {
+        println!("{}", serde_json::json!({"scale": factor}));
     }
     fn transform_changed(
         &mut self,
