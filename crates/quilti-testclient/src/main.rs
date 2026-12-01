@@ -81,6 +81,7 @@ fn parse_args() -> Args {
             "--min" => a.min = size(it.next()),
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
+            "--list-globals" => {}
             "--fullscreen" => a.fullscreen = true,
             "--ssd" => a.ssd = true,
             "--popup" => a.popup = true,
@@ -107,6 +108,16 @@ fn main() {
     let args = parse_args();
     let conn = Connection::connect_to_env().expect("connect to compositor");
     let (globals, queue) = registry_queue_init(&conn).expect("registry");
+    if std::env::args().any(|a| a == "--list-globals") {
+        // One JSON line per advertised global, then exit.
+        for g in globals.contents().clone_list() {
+            println!(
+                "{}",
+                serde_json::json!({"global": g.interface, "version": g.version})
+            );
+        }
+        return;
+    }
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
     WaylandSource::new(conn.clone(), queue)

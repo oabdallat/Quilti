@@ -161,6 +161,48 @@ impl Session {
     }
 
     /// JSON lines the client printed so far.
+    /// Runs an external Wayland tool against this session; `None` if it isn't installed.
+    pub fn tool(&self, cmd: &str, args: &[&str], stdin: Option<&str>) -> Option<std::process::Output> {
+        // Output goes through files: tools like wl-copy fork a child that keeps
+        // stdout open, so a pipe would never reach EOF.
+        let out_path = self.runtime_dir.path().join("tool.out");
+        let err_path = self.runtime_dir.path().join("tool.err");
+        let mut child = Command::new(cmd)
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .stdin(Stdio::piped())
+            .stdout(std::fs::File::create(&out_path).unwrap())
+            .stderr(std::fs::File::create(&err_path).unwrap())
+            .spawn()
+            .ok()?;
+        if let Some(text) = stdin {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        drop(child.stdin.take());
+        let status = child.wait().expect("waiting for tool");
+        Some(std::process::Output {
+            status,
+            stdout: std::fs::read(&out_path).unwrap_or_default(),
+            stderr: std::fs::read(&err_path).unwrap_or_default(),
+        })
+    }
+
+    /// Interfaces the compositor advertises.
+    pub fn globals(&self) -> Vec<String> {
+        let out = Command::new(testclient_bin())
+            .arg("--list-globals")
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .output()
+            .expect("listing globals");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["global"].as_str().map(String::from))
+            .collect()
+    }
+
     pub fn client_output(&self, pid: u32) -> Vec<Value> {
         self.outputs
             .iter()

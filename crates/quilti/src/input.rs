@@ -237,6 +237,8 @@ pub fn terminal_command() -> String {
 
 impl Quilti {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        let seat = self.seat.clone();
+        self.protocols.idle_notifier.notify_activity(&seat);
         match event {
             InputEvent::Keyboard { event } => {
                 let pressed = event.state() == KeyState::Pressed;
@@ -361,6 +363,14 @@ impl Quilti {
             .map(|(_, a)| a.clone());
         if !pressed {
             return None;
+        }
+        // A focused remote desktop or VM asked for every key; only quitting stays ours.
+        let inhibited = {
+            use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+            self.seat.keyboard_shortcuts_inhibited()
+        };
+        if inhibited && self.mode == KeyMode::Normal {
+            return binding.filter(|a| *a == Action::Quit).map(KeyCmd::Action);
         }
         if self.mode != KeyMode::Normal {
             let name = smithay::input::keyboard::xkb::keysym_get_name(sym).to_ascii_lowercase();

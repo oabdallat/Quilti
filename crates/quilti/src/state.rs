@@ -80,6 +80,8 @@ pub struct Quilti {
     pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
+    /// Clipboard managers, activation, idle, scaling and other small protocols.
+    pub protocols: crate::handlers::protocols::Protocols,
 }
 
 impl Quilti {
@@ -100,6 +102,7 @@ impl Quilti {
         let xdg_decoration_state =
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
+        let protocols = crate::handlers::protocols::Protocols::new(&dh, event_loop.handle());
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)
@@ -138,6 +141,7 @@ impl Quilti {
             _xdg_decoration_state: xdg_decoration_state,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             dmabuf_global: None,
+            protocols,
         })
     }
 

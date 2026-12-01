@@ -5,6 +5,7 @@
 mod compositor;
 mod decoration;
 mod dmabuf;
+pub mod protocols;
 mod xdg_shell;
 
 use smithay::{
