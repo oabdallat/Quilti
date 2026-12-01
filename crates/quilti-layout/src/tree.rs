@@ -186,11 +186,19 @@ impl Tree {
     /// Detaches `n` from its parent, collapsing a parent left with one child.
     /// `n` stays allocated (parentless) so it can be re-inserted elsewhere.
     pub(crate) fn detach(&mut self, n: NodeId) {
+        if let Some(survivor) = self.detach_deferred(n) {
+            self.merge_into_parent(survivor);
+        }
+    }
+
+    /// Like [`Tree::detach`] but leaves the same-axis merge to the caller.
+    /// Returns the node that replaced a collapsed parent, if any.
+    fn detach_deferred(&mut self, n: NodeId) -> Option<NodeId> {
         let Some((p, idx)) = self.index_in_parent(n) else {
             if self.root == Some(n) {
                 self.root = None;
             }
-            return;
+            return None;
         };
         self.slot_mut(n).parent = None;
         let remaining = if let Node::Split {
@@ -205,13 +213,61 @@ impl Tree {
             }
             children.clone()
         } else {
-            return;
+            return None;
         };
         if remaining.len() == 1 {
             let only = remaining[0];
             self.replace(p, only);
             self.release(p);
+            return Some(only);
         }
+        None
+    }
+
+    fn is_live(&self, n: NodeId) -> bool {
+        self.slots.get(n.0).is_some_and(Option::is_some)
+    }
+
+    /// Finishes a deferred detach once the tree is consistent again.
+    fn settle(&mut self, survivor: Option<NodeId>) {
+        if let Some(s) = survivor.filter(|s| self.is_live(*s)) {
+            self.merge_into_parent(s);
+        }
+    }
+
+    /// If `n` is a split running the same way as its parent split, splices its
+    /// children into the parent (sharing `n`'s space) so tiles don't shrink by
+    /// half at every nesting level.
+    fn merge_into_parent(&mut self, n: NodeId) {
+        let Some((gp, idx)) = self.index_in_parent(n) else {
+            return;
+        };
+        let (Some(axis), Some(gp_axis)) = (self.split_axis(n), self.split_axis(gp)) else {
+            return;
+        };
+        if axis != gp_axis {
+            return;
+        }
+        let Node::Split {
+            children: kids,
+            weights: kid_weights,
+            ..
+        } = self.node(n).clone()
+        else {
+            return;
+        };
+        for k in &kids {
+            self.slot_mut(*k).parent = Some(gp);
+        }
+        if let Node::Split {
+            children, weights, ..
+        } = &mut self.slot_mut(gp).node
+        {
+            let share = weights[idx];
+            children.splice(idx..=idx, kids.iter().copied());
+            weights.splice(idx..=idx, kid_weights.iter().map(|w| w * share));
+        }
+        self.release(n);
     }
 
     pub(crate) fn new_leaf(&mut self, window: WindowId) -> NodeId {
@@ -330,21 +386,25 @@ impl Tree {
                 weights,
             } => {
                 let len = if *axis == Axis::Row { rect.w } else { rect.h };
-                let gap_total = inner * (children.len() as i32 - 1);
-                let avail = (len - gap_total).max(0);
+                let n = children.len() as i32;
+                // Shrink the gaps of a split too small to give every tile a pixel.
+                let gap = inner.min(((len - n) / (n - 1).max(1)).max(0));
+                let avail = (len - gap * (n - 1)).max(0);
                 let mut pos = 0;
                 for (i, (c, w)) in children.iter().zip(weights).enumerate() {
+                    let left_after = (n - 1 - i as i32) * (1 + gap);
                     let size = if i + 1 == children.len() {
-                        (len - pos).max(0)
+                        (len - pos).max(1)
                     } else {
-                        (avail as f64 * w).floor() as i32
+                        // Never hand out 0 px: a zero size means "client decides" in xdg-shell.
+                        ((avail as f64 * w).floor() as i32).clamp(1, (len - pos - left_after).max(1))
                     };
                     let r = match axis {
                         Axis::Row => Rect::new(rect.x + pos, rect.y, size, rect.h),
                         Axis::Column => Rect::new(rect.x, rect.y + pos, rect.w, size),
                     };
                     self.arrange_node(*c, r, inner, out);
-                    pos += size + inner;
+                    pos += size + gap;
                 }
             }
         }
@@ -494,7 +554,7 @@ impl Tree {
                     }
                     // 2b. Neighbour is a split: move inside it.
                     Some(n_axis) => {
-                        self.detach(leaf);
+                        let survivor = self.detach_deferred(leaf);
                         // `neighbour` survives the detach: only our parent can collapse.
                         let len = self.child_count(neighbour);
                         let at = if n_axis == axis {
@@ -503,17 +563,19 @@ impl Tree {
                             len / 2
                         };
                         self.insert_child(neighbour, at, leaf);
+                        self.settle(survivor);
                     }
                 }
                 MoveOutcome::Moved
             }
             // 3. Step out of our split into the ancestor, next to our branch.
             Some((g, c, idx, _)) => {
-                self.detach(leaf);
+                let survivor = self.detach_deferred(leaf);
                 // Detaching may collapse `c` into its last child, which keeps index `idx` in `g`.
                 let _ = c;
                 let at = if dir.forward() { idx + 1 } else { idx };
                 self.insert_child(g, at, leaf);
+                self.settle(survivor);
                 MoveOutcome::Moved
             }
             None => {
@@ -524,12 +586,13 @@ impl Tree {
                 };
                 match self.split_axis(root) {
                     Some(a) if a != axis => {
-                        self.detach(leaf);
+                        let survivor = self.detach_deferred(leaf);
                         let Some(rest) = self.root else {
                             self.root = Some(leaf);
                             return MoveOutcome::AtEdge;
                         };
                         self.wrap(rest, leaf, axis, !dir.forward());
+                        self.settle(survivor);
                         MoveOutcome::Moved
                     }
                     _ => MoveOutcome::AtEdge,
@@ -681,8 +744,14 @@ mod tests {
         // Every tile edge either touches the area's edge or faces another tile
         // exactly one gap away: no unused strips.
         for (_, a) in &r {
-            let right_ok = a.right() == area.right() || r.iter().any(|(_, b)| b.x == a.right() + G.inner);
-            let bottom_ok = a.bottom() == area.bottom() || r.iter().any(|(_, b)| b.y == a.bottom() + G.inner);
+            // Gaps may shrink (down to 0) in splits too small for them.
+            let near = |d: i32| (0..=G.inner).contains(&d);
+            let right_ok = a.right() == area.right()
+                || r.iter()
+                    .any(|(_, b)| near(b.x - a.right()) && b.y < a.bottom() && a.y < b.bottom());
+            let bottom_ok = a.bottom() == area.bottom()
+                || r.iter()
+                    .any(|(_, b)| near(b.y - a.bottom()) && b.x < a.right() && a.x < b.right());
             assert!(right_ok && bottom_ok, "tile {a:?} leaves a hole");
         }
     }
@@ -781,6 +850,38 @@ mod tests {
         let mut t = build(&[(1, None), (2, Some((1, Down)))]);
         assert_eq!(t.move_window(w(1), Down), MoveOutcome::Moved);
         assert_eq!(t.describe(), "Col[2,1]");
+    }
+
+    #[test]
+    fn collapsed_split_merges_into_same_axis_parent() {
+        // Regression (proptest seed): nested same-axis splits halved tiles down to 0 px.
+        let mut t = Tree::new();
+        for i in 1..=9 {
+            let target = t.windows().last().copied();
+            t.insert(w(i), target, AREA, G);
+        }
+        for (pick, d) in [(13usize, 1usize), (2, 3), (0, 1), (5, 1)] {
+            let ws = t.windows();
+            t.move_window(ws[pick % ws.len()], [Left, Right, Up, Down][d]);
+            assert_tiling_sane(&t, AREA);
+        }
+        let mut t = build(&[(1, None), (2, Some((1, Down))), (3, Some((2, Right)))]);
+        assert_eq!(t.describe(), "Col[1,Row[2,3]]");
+        t.flip_parent(w(2)); // Col[1,Col[2,3]]
+        t.remove(w(1)); // must not leave Col[Col[2,3]] nesting behind
+        assert_eq!(t.describe(), "Col[2,3]");
+        let mut t = build(&[
+            (1, None),
+            (2, Some((1, Right))),
+            (3, Some((2, Down))),
+            (4, Some((3, Right))),
+        ]);
+        assert_eq!(t.describe(), "Row[1,Col[2,Row[3,4]]]");
+        t.remove(w(2)); // Col collapses into Row[3,4] inside Row → flattened
+        assert_eq!(t.describe(), "Row[1,3,4]");
+        let r = rects(&t);
+        // One flat row: 1 keeps half the weight, 3 and 4 share the other half.
+        assert_eq!((r[0].1.w, r[1].1.w, r[2].1.w), (632, 316, 316));
     }
 
     proptest! {
