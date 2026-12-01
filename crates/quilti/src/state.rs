@@ -1,0 +1,187 @@
+//! The compositor's global state.
+//!
+//! Everything the Wayland protocol handlers need lives in [`Quilti`]. Smithay is
+//! callback-driven: calloop wakes up on a client message, input event or timer and
+//! calls us with `&mut Quilti`, so this struct is the single source of truth.
+
+use std::{ffi::OsString, sync::Arc, time::Instant};
+
+use anyhow::Context;
+use smithay::{
+    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    input::{Seat, SeatState, pointer::CursorImageStatus},
+    output::Output,
+    reexports::{
+        calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic},
+        wayland_server::{
+            Display, DisplayHandle,
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::wl_surface::WlSurface,
+        },
+    },
+    utils::{Logical, Point},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        output::OutputManagerState,
+        selection::data_device::DataDeviceState,
+        shell::xdg::XdgShellState,
+        shm::ShmState,
+        socket::ListeningSocketSource,
+    },
+};
+
+use crate::backend::Backend;
+
+pub struct Quilti {
+    pub start_time: Instant,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+    pub loop_handle: LoopHandle<'static, Quilti>,
+    pub loop_signal: LoopSignal,
+
+    /// The 2D plane windows and outputs are placed on.
+    pub space: Space<Window>,
+    pub popups: PopupManager,
+
+    // Protocol state owned by Smithay.
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<Quilti>,
+    pub data_device_state: DataDeviceState,
+
+    pub seat: Seat<Quilti>,
+    pub cursor_status: CursorImageStatus,
+
+    /// Set by `main` once a backend exists. `None` only during start-up.
+    pub backend: Option<Backend>,
+    /// Toplevels that exist but have not attached a buffer yet.
+    pub pending: crate::shell::PendingWindows,
+    /// Monotonic counter for [`crate::shell::WindowId`]s.
+    pub next_window_id: u64,
+}
+
+impl Quilti {
+    /// Creates the state, registers the protocol globals and starts listening for
+    /// clients on `socket` (or the first free `wayland-N` name).
+    pub fn new(
+        event_loop: &mut EventLoop<'static, Quilti>,
+        display: Display<Quilti>,
+        socket: Option<&str>,
+    ) -> anyhow::Result<Quilti> {
+        let dh = display.handle();
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+
+        let mut seat_state = SeatState::new();
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
+        seat.add_keyboard(Default::default(), 600, 25)
+            .context("creating keyboard (xkb keymap)")?;
+        seat.add_pointer();
+
+        let socket_name = Self::listen(display, event_loop, socket)?;
+
+        Ok(Quilti {
+            start_time: Instant::now(),
+            socket_name,
+            display_handle: dh,
+            loop_handle: event_loop.handle(),
+            loop_signal: event_loop.get_signal(),
+            space: Space::default(),
+            popups: PopupManager::default(),
+            compositor_state,
+            xdg_shell_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            seat,
+            cursor_status: CursorImageStatus::default_named(),
+            backend: None,
+            pending: Default::default(),
+            next_window_id: 1,
+        })
+    }
+
+    fn listen(
+        display: Display<Quilti>,
+        event_loop: &mut EventLoop<'static, Quilti>,
+        socket: Option<&str>,
+    ) -> anyhow::Result<OsString> {
+        // `new_auto` skips names whose lock file is held, so we never steal the host
+        // compositor's socket (KDE uses `wayland-0`/`wayland-1`).
+        let source = match socket {
+            Some(name) => ListeningSocketSource::with_name(name),
+            None => ListeningSocketSource::new_auto(),
+        }
+        .context("binding the Wayland socket")?;
+        let name = source.socket_name().to_os_string();
+
+        let handle = event_loop.handle();
+        handle
+            .insert_source(source, |stream, _, state| {
+                if let Err(err) = state
+                    .display_handle
+                    .insert_client(stream, Arc::new(ClientState::default()))
+                {
+                    tracing::warn!(?err, "failed to add client");
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("inserting socket source: {e}"))?;
+
+        handle
+            .insert_source(
+                Generic::new(display, Interest::READ, Mode::Level),
+                |_, display, state| {
+                    // SAFETY: the display is owned by this source and never dropped while
+                    // the source is alive.
+                    if let Err(err) = unsafe { display.get_mut().dispatch_clients(state) } {
+                        tracing::error!(?err, "dispatching clients failed");
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("inserting display source: {e}"))?;
+
+        Ok(name)
+    }
+
+    /// Every output's rectangle unioned; the first output is the "primary" for now.
+    pub fn primary_output(&self) -> Option<Output> {
+        self.space.outputs().next().cloned()
+    }
+
+    /// Topmost surface under `pos`, with that surface's origin in global coordinates.
+    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.space.element_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(s, p)| (s, (p + location).to_f64()))
+        })
+    }
+
+    /// Flushes pending events to clients. Called after every render.
+    pub fn flush(&mut self) {
+        self.space.refresh();
+        self.popups.cleanup();
+        if let Err(err) = self.display_handle.flush_clients() {
+            tracing::warn!(?err, "flushing clients failed");
+        }
+    }
+}
+
+/// Per-client data.
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}

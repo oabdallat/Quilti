@@ -4,6 +4,7 @@ description = "A Pop!_OS-style auto-tiling Wayland compositor"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+repository.workspace = true
 
 [features]
 # Synthetic input injection over IPC; enabled only for integration tests.
@@ -17,6 +18,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 png.workspace = true
+calloop.workspace = true
 
 [dependencies.smithay]
 workspace = true

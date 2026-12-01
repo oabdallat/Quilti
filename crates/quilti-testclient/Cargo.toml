@@ -4,4 +4,5 @@ description = "Minimal Wayland client used by Quilti's integration tests"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+repository.workspace = true
 publish = false
