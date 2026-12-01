@@ -103,6 +103,8 @@ pub enum KeyCmd {
     ModeCancel,
     /// Swallowed (a mode is active), nothing else to do.
     Swallow,
+    /// Ctrl+Alt+Fn: switch virtual terminal.
+    Vt(i32),
 }
 
 impl Action {
@@ -160,6 +162,14 @@ impl Action {
 
 /// COSMIC's default bindings. Nested inside another desktop the host grabs
 /// Super combinations, so `nested` swaps Super for Alt.
+/// Ctrl+Alt+F1…F12 arrive as `XF86Switch_VT_n` keysyms: the VT to switch to.
+pub fn vt_for_keysym(sym: smithay::input::keyboard::Keysym) -> Option<i32> {
+    use smithay::input::keyboard::xkb;
+    let first = xkb::keysym_from_name("XF86Switch_VT_1", xkb::KEYSYM_NO_FLAGS).raw();
+    let n = sym.raw().checked_sub(first)?;
+    (n < 12).then_some(n as i32 + 1)
+}
+
 /// Keyboard resize step, in logical px.
 pub const RESIZE_STEP: i32 = 32;
 
@@ -248,6 +258,10 @@ impl Quilti {
                                 true => FilterResult::Intercept(KeyCmd::Swallow),
                                 false => FilterResult::Forward,
                             };
+                        }
+                        if let Some(vt) = vt_for_keysym(handle.modified_sym()) {
+                            state.keys.press(code, true);
+                            return FilterResult::Intercept(KeyCmd::Vt(vt));
                         }
                         let Some(sym) = handle.raw_latin_sym_or_raw_current_sym() else {
                             state.keys.press(code, false);
@@ -370,6 +384,12 @@ impl Quilti {
     pub fn run_key(&mut self, cmd: KeyCmd) {
         match (cmd, self.mode) {
             (KeyCmd::Action(a), _) => self.do_action(a),
+            (KeyCmd::Vt(vt), _) => {
+                #[cfg(feature = "udev")]
+                self.change_vt(vt);
+                #[cfg(not(feature = "udev"))]
+                let _ = vt;
+            }
             (KeyCmd::ModeDir(d), KeyMode::Resize { grow }) => {
                 self.ws()
                     .resize_focused(d, if grow { RESIZE_STEP } else { -RESIZE_STEP });
@@ -693,5 +713,19 @@ mod tests {
         assert!(t.release(113), "release of an intercepted press is swallowed");
         assert!(!t.release(133), "Super's release must reach the client");
         assert!(!t.release(999), "unknown keys go to the client");
+    }
+}
+
+#[cfg(test)]
+mod vt_tests {
+    use super::vt_for_keysym;
+    use smithay::input::keyboard::xkb;
+
+    #[test]
+    fn vt_keys_map_to_1_to_12() {
+        let k = |n: &str| xkb::keysym_from_name(n, xkb::KEYSYM_NO_FLAGS);
+        assert_eq!(vt_for_keysym(k("XF86Switch_VT_1")), Some(1));
+        assert_eq!(vt_for_keysym(k("XF86Switch_VT_12")), Some(12));
+        assert_eq!(vt_for_keysym(k("F1")), None);
     }
 }

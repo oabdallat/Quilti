@@ -16,7 +16,6 @@ use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 use crate::{cli::Command, state::Quilti};
 
 fn main() -> anyhow::Result<()> {
-    init_logging();
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
@@ -24,6 +23,8 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    let session = matches!(command, Command::Run { session: true, .. });
+    init_logging(session);
     match command {
         Command::Help => {
             println!("{}", cli::USAGE);
@@ -37,11 +38,24 @@ fn main() -> anyhow::Result<()> {
             backend,
             command,
             socket,
-        } => run(backend, command, socket),
+            session,
+        } => {
+            // Logged through tracing so a session's failure reaches the journal.
+            if let Err(err) = run(backend, command, socket, session) {
+                tracing::error!("{err:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
-fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String>) -> anyhow::Result<()> {
+fn run(
+    backend: cli::BackendKind,
+    command: Option<String>,
+    socket: Option<String>,
+    session: bool,
+) -> anyhow::Result<()> {
     let mut event_loop: EventLoop<'static, Quilti> = EventLoop::try_new()?;
     let display: Display<Quilti> = Display::new()?;
     let mut state = Quilti::new(&mut event_loop, display, socket.as_deref())?;
@@ -50,6 +64,10 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
     match backend {
         cli::BackendKind::Headless => backend::headless::init(&mut state, (1280, 720))?,
         cli::BackendKind::Winit => backend::winit::init(&mut state)?,
+        #[cfg(feature = "udev")]
+        cli::BackendKind::Udev => backend::udev::init(&mut state)?,
+        #[cfg(not(feature = "udev"))]
+        cli::BackendKind::Udev => anyhow::bail!("built without the udev feature"),
     }
 
     match config::Config::load() {
@@ -64,6 +82,12 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
     let ipc_path = ipc::init(&mut state)?;
     // SAFETY: single-threaded at this point; children inherit our socket name.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
+    if session {
+        // Let D-Bus/systemd-activated services (portals, notifications) find us.
+        spawn(activation_env_command(
+            std::env::var_os("QUILTI_PRIVATE_BUS").is_some(),
+        ));
+    }
     for cmd in autostart {
         spawn(&cmd);
     }
@@ -78,6 +102,19 @@ fn run(backend: cli::BackendKind, command: Option<String>, socket: Option<String
     result?;
     tracing::info!("bye");
     Ok(())
+}
+
+/// Exports our variables to D-Bus activation. On a private bus (started from a
+/// TTY next to a running KDE session) the shared systemd user environment is
+/// left alone, so KDE's services never point at our socket.
+fn activation_env_command(private_bus: bool) -> &'static str {
+    if private_bus {
+        "dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+         XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORMTHEME"
+    } else {
+        "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+         XDG_SESSION_TYPE XDG_SESSION_DESKTOP QT_QPA_PLATFORMTHEME"
+    }
 }
 
 /// Spawns a shell command detached from us.
@@ -102,11 +139,38 @@ fn ctrlc_stop(
     Ok(())
 }
 
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+/// Logs to stderr; a login session logs to the systemd journal instead
+/// (`journalctl --user -t quilti`), and panics are logged before exiting.
+fn init_logging(session: bool) {
+    use tracing_subscriber::prelude::*;
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+    };
+    let journald =
+        session.then(|| tracing_journald::layer().map(|l| l.with_syslog_identifier("quilti".into())));
+    match journald {
+        Some(Ok(layer)) => tracing_subscriber::registry().with(filter()).with(layer).init(),
+        _ => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_writer(std::io::stderr)
+            .init(),
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_bus_never_touches_systemd_environment() {
+        assert!(!activation_env_command(true).contains("--systemd"));
+        assert!(activation_env_command(false).contains("--systemd"));
+        assert!(activation_env_command(true).contains("WAYLAND_DISPLAY"));
+    }
 }

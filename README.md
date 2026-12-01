@@ -13,7 +13,7 @@ examples (MIT) are the only code it builds on.
 | 1 | Skeleton: nested (winit) + headless backends, xdg-shell, keyboard/pointer, IPC | done |
 | 2 | Tiling core (split tree, focus, move, orientation, float, close) | done |
 | 3 | Workspaces, stacks, mouse drag/resize, gaps, active hint, float rules, config | done |
-| 4 | Real session (DRM/KMS, libinput, libseat), `quilti.desktop` | planned |
+| 4 | Real session (DRM/KMS, libinput, libseat), `quilti.desktop` | built; awaiting hardware check ([checklist](docs/testing/real-session.md)) |
 | 5 | Daily driver: multi-monitor, XWayland, layer-shell, lock, screencast, clipboard, HiDPI | planned |
 
 Design: [`docs/superpowers/specs/2026-12-01-quilti-design.md`](docs/superpowers/specs/2026-12-01-quilti-design.md)
@@ -25,6 +25,19 @@ sudo dnf install rust cargo wayland-devel libxkbcommon-devel pixman-devel mesa-l
   mesa-libgbm-devel libinput-devel libseat-devel systemd-devel libdrm-devel libdisplay-info-devel foot
 cargo build --release
 ```
+
+## Running as your session
+
+```sh
+cargo build --release
+sudo ./resources/install.sh      # adds "Quilti" to the login screen's session menu
+```
+
+Try it from a text console first (Ctrl+Alt+F3, log in, run `quilti-session`), then pick
+**Quilti** in Plasma Login Manager. It never becomes the default session; Ctrl+Alt+F1…F12
+switch consoles, Super+Alt+Escape quits. Logs: `journalctl --user -t quilti -b`.
+Step-by-step checks: [docs/testing/real-session.md](docs/testing/real-session.md).
+Remove with `sudo ./resources/uninstall.sh`.
 
 ## Running nested (inside your current desktop)
 
