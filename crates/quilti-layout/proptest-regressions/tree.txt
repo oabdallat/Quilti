@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc d3bf84262be1e5bdabe1edbd1f8d9ec9e35ed7203bcb8ed91201db36c15948af # shrinks to ops = [Insert(0), Insert(0)]
+cc 5bcfa739155d424869dfcee1d0d5a20ffaae75da4574e9896b627732eac0100e # shrinks to n = 9, moves = [(13, 1), (2, 3), (0, 1), (5, 1)]

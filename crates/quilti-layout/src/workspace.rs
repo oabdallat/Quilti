@@ -98,6 +98,11 @@ impl Workspace {
         self.focus.clone()
     }
 
+    /// Text form of the tiling tree, e.g. `Row[1,Col[2,3]]`.
+    pub fn describe(&self) -> String {
+        self.tree.describe()
+    }
+
     pub fn focused(&self) -> Option<WindowId> {
         self.focus.last().copied()
     }
@@ -258,6 +263,14 @@ impl Workspace {
             crate::MoveOutcome::AtEdge
         } else {
             crate::MoveOutcome::Moved
+        }
+    }
+
+    /// Centres a floating window at `size` (used once a dialog's real size is known).
+    pub fn center_floating(&mut self, id: WindowId, size: (i32, i32)) {
+        let rect = self.centered(size);
+        if let Some(f) = self.floating.iter_mut().find(|f| f.id == id) {
+            f.rect = rect;
         }
     }
 
@@ -712,5 +725,16 @@ mod tests {
             ws.move_dir(Direction::Up);
         }
         assert_eq!(place(&ws, 4).rect.y, 0, "clamped to the area");
+    }
+
+    #[test]
+    fn set_floating_rect_recentres_dialog() {
+        let mut ws = ws();
+        ws.add_window(w(1), true, None);
+        ws.center_floating(w(1), (300, 200));
+        assert_eq!(place(&ws, 1).rect, Rect::new(490, 260, 300, 200));
+        ws.add_window(w(2), false, None);
+        ws.center_floating(w(2), (10, 10));
+        assert_eq!(place(&ws, 2).layer, Layer::Tiled, "only floating windows move");
     }
 }

@@ -24,6 +24,8 @@ use crate::state::Quilti;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     GetWindows,
+    GetTree,
+    Action { action: String },
     Screenshot { path: PathBuf },
     Quit,
 }
@@ -33,6 +35,7 @@ pub enum Request {
 pub enum Reply {
     Ok,
     Windows(Vec<WindowInfo>),
+    Tree(TreeInfo),
     Error { message: String },
 }
 
@@ -46,6 +49,26 @@ pub struct WindowInfo {
     pub w: i32,
     pub h: i32,
     pub focused: bool,
+}
+
+/// The layout as the workspace sees it (for tests and debugging).
+#[derive(Debug, Clone, Serialize)]
+pub struct TreeInfo {
+    pub tiling: bool,
+    pub focused: Option<u64>,
+    /// Text form of the split tree, e.g. `Row[1,Col[2,3]]`.
+    pub layout: String,
+    pub placements: Vec<PlacementInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlacementInfo {
+    pub id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub layer: &'static str,
 }
 
 pub fn parse_request(line: &str) -> Result<Request, String> {
@@ -125,6 +148,16 @@ impl Quilti {
     pub fn handle_request(&mut self, req: Request) -> Reply {
         match req {
             Request::GetWindows => Reply::Windows(self.window_infos()),
+            Request::GetTree => Reply::Tree(self.tree_info()),
+            Request::Action { action } => match crate::input::Action::parse(&action) {
+                Some(a) => {
+                    self.do_action(a);
+                    Reply::Ok
+                }
+                None => Reply::Error {
+                    message: format!("unknown action {action:?}"),
+                },
+            },
             Request::Screenshot { path } => match self.screenshot(&path) {
                 Ok(()) => Reply::Ok,
                 Err(e) => Reply::Error {
@@ -135,6 +168,33 @@ impl Quilti {
                 self.loop_signal.stop();
                 Reply::Ok
             }
+        }
+    }
+
+    pub fn tree_info(&self) -> TreeInfo {
+        use quilti_layout::Layer;
+        let ws = &self.shell.workspace;
+        TreeInfo {
+            tiling: ws.tiling(),
+            focused: ws.focused().map(|id| id.0),
+            layout: ws.describe(),
+            placements: ws
+                .placements()
+                .into_iter()
+                .map(|p| PlacementInfo {
+                    id: p.id.0,
+                    x: p.rect.x,
+                    y: p.rect.y,
+                    w: p.rect.w,
+                    h: p.rect.h,
+                    layer: match p.layer {
+                        Layer::Tiled => "tiled",
+                        Layer::Floating => "floating",
+                        Layer::Maximized => "maximized",
+                        Layer::Fullscreen => "fullscreen",
+                    },
+                })
+                .collect(),
         }
     }
 

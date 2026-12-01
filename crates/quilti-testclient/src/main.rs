@@ -209,8 +209,17 @@ impl WindowHandler for App {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(400);
-        let h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(300);
+        let mut w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(400);
+        let mut h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(300);
+        // Like real toolkits, never draw outside our own min/max size.
+        if let Some((min_w, min_h)) = self.args.min {
+            w = w.max(min_w);
+            h = h.max(min_h);
+        }
+        if let Some((max_w, max_h)) = self.args.max {
+            w = w.min(max_w.max(1));
+            h = h.min(max_h.max(1));
+        }
         self.size = (w, h);
         println!(
             "{}",
