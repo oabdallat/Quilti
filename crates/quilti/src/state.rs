@@ -57,12 +57,10 @@ pub struct Quilti {
 
     /// Set by `main` once a backend exists. `None` only during start-up.
     pub backend: Option<Backend>,
-    /// Toplevels that exist but have not attached a buffer yet.
-    pub pending: crate::shell::PendingWindows,
+    /// Window management: the layout workspace and window bookkeeping.
+    pub shell: crate::shell::Shell,
     /// Compositor key bindings, checked before keys reach clients.
     pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
-    /// Monotonic counter for [`crate::shell::WindowId`]s.
-    pub next_window_id: u64,
 }
 
 impl Quilti {
@@ -106,9 +104,8 @@ impl Quilti {
             seat,
             cursor_status: CursorImageStatus::default_named(),
             backend: None,
-            pending: Default::default(),
-            next_window_id: 1,
-            bindings: crate::input::default_bindings(),
+            shell: Default::default(),
+            bindings: crate::input::default_bindings(false),
         })
     }
 

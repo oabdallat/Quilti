@@ -41,8 +41,12 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
     output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
+    // KWin and other hosts grab Super shortcuts, so nested Quilti uses Alt.
+    let nested_super = std::env::var("QUILTI_NESTED_MOD").is_ok_and(|m| m.eq_ignore_ascii_case("super"));
+    state.bindings = crate::input::default_bindings(!nested_super);
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
+    state.output_changed();
     state.backend = Some(Backend::Winit(Box::new(Winit {
         backend,
         output,
@@ -61,7 +65,7 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
                     w.output.change_current_state(Some(mode), None, None, None);
                     w.output.set_preferred(mode);
                 }
-                state.arrange();
+                state.output_changed();
             }
             WinitEvent::Input(event) => state.process_input_event(event),
             WinitEvent::Redraw => state.render_winit(),

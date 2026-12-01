@@ -2,13 +2,7 @@ use smithay::{
     desktop::{PopupKind, Window, find_popup_root_surface, get_popup_toplevel_coords},
     reexports::wayland_server::protocol::{wl_seat, wl_surface::WlSurface},
     utils::Serial,
-    wayland::{
-        compositor::with_states,
-        shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
-        },
-    },
+    wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
 };
 
 use crate::state::Quilti;
@@ -45,6 +39,26 @@ impl XdgShellHandler for Quilti {
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
         // Popup grabs arrive with Phase 3's pointer grabs.
     }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_state(&surface, Some(true), None);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_state(&surface, Some(false), None);
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        self.request_state(&surface, None, Some(true));
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.request_state(&surface, None, Some(false));
+    }
 }
 
 impl Quilti {
@@ -58,15 +72,9 @@ impl Quilti {
                 self.unmap_by_client(&window);
                 return;
             }
-            let initial_sent = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|d| d.lock().ok().map(|d| d.initial_configure_sent))
-                    .unwrap_or(true)
-            });
-            if !initial_sent && let Some(t) = window.toplevel() {
-                t.send_configure();
+            let initial_sent = window.toplevel().is_some_and(|t| t.is_initial_configure_sent());
+            if !initial_sent {
+                self.place_new_window(&window);
             }
             self.map_if_ready(&window);
         }

@@ -54,6 +54,7 @@ pub fn init(state: &mut Quilti, size: (i32, i32)) -> anyhow::Result<()> {
     state.space.map_output(&output, (0, 0));
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
+    state.output_changed();
     state.backend = Some(Backend::Headless(Box::new(Headless {
         renderer,
         image,

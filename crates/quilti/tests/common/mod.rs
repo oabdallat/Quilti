@@ -7,7 +7,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,8 @@ pub struct Session {
     pub runtime_dir: tempfile::TempDir,
     pub socket: String,
     clients: Vec<Child>,
+    /// stdout lines of each client, by pid.
+    outputs: Vec<(u32, Arc<Mutex<Vec<String>>>)>,
 }
 
 pub fn quilti_bin() -> PathBuf {
@@ -66,6 +68,7 @@ impl Session {
             runtime_dir,
             socket: String::new(),
             clients: vec![],
+            outputs: vec![],
         };
         session.socket = session.wait_for_socket();
         session
@@ -139,8 +142,70 @@ impl Session {
             .spawn()
             .expect("spawning test client");
         let pid = child.id();
+        let mut child = child;
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stdout) = child.stdout.take() {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        self.outputs.push((pid, lines));
         self.clients.push(child);
         pid
+    }
+
+    /// JSON lines the client printed so far.
+    pub fn client_output(&self, pid: u32) -> Vec<Value> {
+        self.outputs
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, l)| {
+                l.lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|s| serde_json::from_str(s).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The client's configure events.
+    pub fn configures(&self, pid: u32) -> Vec<Value> {
+        self.client_output(pid)
+            .into_iter()
+            .filter_map(|v| v.get("configure").cloned())
+            .collect()
+    }
+
+    pub fn action(&self, name: &str) {
+        let reply = self.ipc(serde_json::json!({"cmd": "action", "action": name}));
+        assert_eq!(reply, serde_json::json!("ok"), "action {name}");
+    }
+
+    pub fn tree(&self) -> Value {
+        self.ipc(serde_json::json!({"cmd": "get_tree"}))["tree"].clone()
+    }
+
+    /// Waits until the layout settles: every client has drawn at its placement.
+    pub fn wait_settled(&self, n: usize) -> Vec<Value> {
+        self.wait_for(Duration::from_secs(5), |w| {
+            w.len() == n && {
+                let tree = self.tree();
+                w.iter().all(|win| {
+                    tree["placements"].as_array().into_iter().flatten().any(|p| {
+                        p["id"] == win["id"]
+                            && p["x"] == win["x"]
+                            && p["y"] == win["y"]
+                            && p["w"] == win["w"]
+                            && p["h"] == win["h"]
+                    })
+                })
+            }
+        })
     }
 
     pub fn kill_client(&mut self, pid: u32) {

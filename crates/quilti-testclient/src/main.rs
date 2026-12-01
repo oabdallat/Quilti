@@ -39,6 +39,8 @@ struct Args {
     exit_after: Option<Duration>,
     hide_after: Option<Duration>,
     show_after: Option<Duration>,
+    fullscreen: bool,
+    maximized: bool,
 }
 
 fn parse_args() -> Args {
@@ -52,6 +54,8 @@ fn parse_args() -> Args {
         exit_after: None,
         hide_after: None,
         show_after: None,
+        fullscreen: false,
+        maximized: false,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -72,6 +76,8 @@ fn parse_args() -> Args {
             "--min" => a.min = size(it.next()),
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
+            "--fullscreen" => a.fullscreen = true,
+            "--maximized" => a.maximized = true,
             "--exit-after-ms" => {
                 a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
             }
@@ -113,6 +119,13 @@ fn main() {
     window.set_app_id(args.app_id.clone());
     window.set_min_size(args.min);
     window.set_max_size(args.max);
+    // Like `mpv --fs`: ask for the state before the first commit.
+    if args.fullscreen {
+        window.set_fullscreen(None);
+    }
+    if args.maximized {
+        window.set_maximized();
+    }
     window.commit();
 
     let pool = SlotPool::new(400 * 300 * 4, &shm).expect("shm pool");
@@ -209,8 +222,17 @@ impl WindowHandler for App {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(400);
-        let h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(300);
+        let mut w = configure.new_size.0.map(NonZeroU32::get).unwrap_or(400);
+        let mut h = configure.new_size.1.map(NonZeroU32::get).unwrap_or(300);
+        // Like real toolkits, never draw outside our own min/max size.
+        if let Some((min_w, min_h)) = self.args.min {
+            w = w.max(min_w);
+            h = h.max(min_h);
+        }
+        if let Some((max_w, max_h)) = self.args.max {
+            w = w.min(max_w.max(1));
+            h = h.min(max_h.max(1));
+        }
         self.size = (w, h);
         println!(
             "{}",

@@ -1,9 +1,15 @@
 //! Pure tiling layout model for Quilti. No Wayland, no IO.
+//!
+//! The model mirrors Pop!_OS/COSMIC auto-tiling: a tree of splits whose leaves
+//! are windows. A new window splits the focused tile in two along its longer
+//! side; closing a window gives its space back to its siblings.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn it_builds() {
-        assert_eq!(1 + 1, 2);
-    }
-}
+pub mod geometry;
+pub mod rules;
+pub mod tree;
+pub mod workspace;
+
+pub use geometry::{Axis, Direction, Gaps, Rect};
+pub use rules::{FloatRules, WindowInfo, should_float};
+pub use tree::{MoveOutcome, Tree, WindowId};
+pub use workspace::{Layer, Placement, Workspace};
