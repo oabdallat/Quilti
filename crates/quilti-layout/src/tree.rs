@@ -1,0 +1,571 @@
+//! The split tree.
+//!
+//! An arena of nodes. Leaves hold windows; splits lay their children out in a
+//! row or a column, each child taking a share (`weight`) of the split's length.
+//! Invariants (see [`Tree::check`]): splits have at least two children, weights
+//! are positive and sum to 1, parent links match, and each window appears once.
+
+use crate::geometry::{Axis, Direction, Gaps, Rect};
+
+/// A window as the layout knows it. The compositor maps these to real windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WindowId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NodeId(usize);
+
+#[derive(Debug, Clone)]
+pub(crate) enum Node {
+    Split {
+        axis: Axis,
+        children: Vec<NodeId>,
+        weights: Vec<f64>,
+    },
+    Leaf {
+        window: WindowId,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    node: Node,
+    parent: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tree {
+    slots: Vec<Option<Slot>>,
+    free: Vec<usize>,
+    root: Option<NodeId>,
+}
+
+impl Tree {
+    pub fn new() -> Tree {
+        Tree::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        self.leaf_of(id).is_some()
+    }
+
+    /// Windows in tree order (left-to-right, top-to-bottom).
+    pub fn windows(&self) -> Vec<WindowId> {
+        let mut out = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_windows(root, &mut out);
+        }
+        out
+    }
+
+    fn collect_windows(&self, n: NodeId, out: &mut Vec<WindowId>) {
+        match &self.slot(n).node {
+            Node::Leaf { window } => out.push(*window),
+            Node::Split { children, .. } => {
+                for c in children {
+                    self.collect_windows(*c, out);
+                }
+            }
+        }
+    }
+
+    // ---- arena helpers -------------------------------------------------
+
+    fn slot(&self, n: NodeId) -> &Slot {
+        self.slots[n.0].as_ref().expect("live node")
+    }
+
+    fn slot_mut(&mut self, n: NodeId) -> &mut Slot {
+        self.slots[n.0].as_mut().expect("live node")
+    }
+
+    pub(crate) fn node(&self, n: NodeId) -> &Node {
+        &self.slot(n).node
+    }
+
+    pub(crate) fn parent(&self, n: NodeId) -> Option<NodeId> {
+        self.slot(n).parent
+    }
+
+    fn alloc(&mut self, node: Node, parent: Option<NodeId>) -> NodeId {
+        let slot = Some(Slot { node, parent });
+        match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = slot;
+                NodeId(i)
+            }
+            None => {
+                self.slots.push(slot);
+                NodeId(self.slots.len() - 1)
+            }
+        }
+    }
+
+    fn release(&mut self, n: NodeId) {
+        self.slots[n.0] = None;
+        self.free.push(n.0);
+    }
+
+    pub(crate) fn leaf_of(&self, id: WindowId) -> Option<NodeId> {
+        self.slots.iter().enumerate().find_map(|(i, s)| match s {
+            Some(Slot {
+                node: Node::Leaf { window },
+                ..
+            }) if *window == id => Some(NodeId(i)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn index_in_parent(&self, n: NodeId) -> Option<(NodeId, usize)> {
+        let p = self.parent(n)?;
+        match &self.slot(p).node {
+            Node::Split { children, .. } => children.iter().position(|c| *c == n).map(|i| (p, i)),
+            Node::Leaf { .. } => None,
+        }
+    }
+
+    /// Puts `new` where `old` was (same parent slot and weight, or as root).
+    fn replace(&mut self, old: NodeId, new: NodeId) {
+        let parent = self.parent(old);
+        self.slot_mut(new).parent = parent;
+        match parent {
+            None => self.root = Some(new),
+            Some(p) => {
+                if let Node::Split { children, .. } = &mut self.slot_mut(p).node {
+                    for c in children.iter_mut() {
+                        if *c == old {
+                            *c = new;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wraps `node` in a new two-child split with `other`.
+    pub(crate) fn wrap(&mut self, node: NodeId, other: NodeId, axis: Axis, other_first: bool) -> NodeId {
+        let children = if other_first {
+            vec![other, node]
+        } else {
+            vec![node, other]
+        };
+        let split = self.alloc(
+            Node::Split {
+                axis,
+                children,
+                weights: vec![0.5, 0.5],
+            },
+            None,
+        );
+        self.replace(node, split);
+        self.slot_mut(node).parent = Some(split);
+        self.slot_mut(other).parent = Some(split);
+        split
+    }
+
+    /// Inserts `child` into `split` at `index`, giving it a 1/n share.
+    pub(crate) fn insert_child(&mut self, split: NodeId, index: usize, child: NodeId) {
+        self.slot_mut(child).parent = Some(split);
+        if let Node::Split {
+            children, weights, ..
+        } = &mut self.slot_mut(split).node
+        {
+            let n = (children.len() + 1) as f64;
+            for w in weights.iter_mut() {
+                *w *= 1.0 - 1.0 / n;
+            }
+            let index = index.min(children.len());
+            children.insert(index, child);
+            weights.insert(index, 1.0 / n);
+        }
+    }
+
+    /// Detaches `n` from its parent, collapsing a parent left with one child.
+    /// `n` stays allocated (parentless) so it can be re-inserted elsewhere.
+    pub(crate) fn detach(&mut self, n: NodeId) {
+        let Some((p, idx)) = self.index_in_parent(n) else {
+            if self.root == Some(n) {
+                self.root = None;
+            }
+            return;
+        };
+        self.slot_mut(n).parent = None;
+        let remaining = if let Node::Split {
+            children, weights, ..
+        } = &mut self.slot_mut(p).node
+        {
+            children.remove(idx);
+            weights.remove(idx);
+            let sum: f64 = weights.iter().sum();
+            for w in weights.iter_mut() {
+                *w /= sum;
+            }
+            children.clone()
+        } else {
+            return;
+        };
+        if remaining.len() == 1 {
+            let only = remaining[0];
+            self.replace(p, only);
+            self.release(p);
+        }
+    }
+
+    pub(crate) fn new_leaf(&mut self, window: WindowId) -> NodeId {
+        self.alloc(Node::Leaf { window }, None)
+    }
+
+    // ---- public operations ----------------------------------------------
+
+    /// Adds `new` following the Pop rule: split `target`'s tile along its longer
+    /// side (side by side if wider than tall), new window after. Without a target
+    /// the root is split by the shape of `area`.
+    pub fn insert(&mut self, new: WindowId, target: Option<WindowId>, area: Rect, gaps: Gaps) {
+        if self.contains(new) {
+            return;
+        }
+        let leaf = self.new_leaf(new);
+        let Some(root) = self.root else {
+            self.root = Some(leaf);
+            return;
+        };
+        let rects = self.arrange(area, gaps);
+        let target = target.and_then(|t| {
+            self.leaf_of(t)
+                .zip(rects.iter().find(|(w, _)| *w == t).map(|(_, r)| *r))
+        });
+        match target {
+            Some((node, rect)) => {
+                let axis = if rect.w > rect.h { Axis::Row } else { Axis::Column };
+                self.wrap(node, leaf, axis, false);
+            }
+            None => {
+                let shape = area.shrink(gaps.outer);
+                let axis = if shape.w > shape.h {
+                    Axis::Row
+                } else {
+                    Axis::Column
+                };
+                match &self.slot(root).node {
+                    Node::Split {
+                        axis: a, children, ..
+                    } if *a == axis => {
+                        let end = children.len();
+                        self.insert_child(root, end, leaf);
+                    }
+                    _ => {
+                        self.wrap(root, leaf, axis, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds `new` next to `target` on the `dir` side.
+    pub fn insert_beside(&mut self, new: WindowId, target: WindowId, dir: Direction) {
+        if self.contains(new) {
+            return;
+        }
+        let Some(t) = self.leaf_of(target) else { return };
+        let leaf = self.new_leaf(new);
+        match self.index_in_parent(t) {
+            Some((p, idx)) if matches!(self.node(p), Node::Split { axis, .. } if *axis == dir.axis()) => {
+                self.insert_child(p, if dir.forward() { idx + 1 } else { idx }, leaf);
+            }
+            _ => {
+                self.wrap(t, leaf, dir.axis(), !dir.forward());
+            }
+        }
+    }
+
+    /// Removes a window. Returns false if it wasn't in the tree.
+    pub fn remove(&mut self, id: WindowId) -> bool {
+        let Some(leaf) = self.leaf_of(id) else {
+            return false;
+        };
+        self.detach(leaf);
+        self.release(leaf);
+        true
+    }
+
+    pub fn parent_axis(&self, id: WindowId) -> Option<Axis> {
+        let p = self.parent(self.leaf_of(id)?)?;
+        match self.node(p) {
+            Node::Split { axis, .. } => Some(*axis),
+            Node::Leaf { .. } => None,
+        }
+    }
+
+    /// Flips the orientation of the split containing `id`. False if it has none.
+    pub fn flip_parent(&mut self, id: WindowId) -> bool {
+        let Some(p) = self.leaf_of(id).and_then(|l| self.parent(l)) else {
+            return false;
+        };
+        if let Node::Split { axis, .. } = &mut self.slot_mut(p).node {
+            *axis = axis.flip();
+            return true;
+        }
+        false
+    }
+
+    /// Computes every window's rectangle. Tiles never overlap; rounding leftovers
+    /// go to the last child of each split so tiles exactly fill their split.
+    pub fn arrange(&self, area: Rect, gaps: Gaps) -> Vec<(WindowId, Rect)> {
+        let mut out = Vec::new();
+        if let Some(root) = self.root {
+            self.arrange_node(root, area.shrink(gaps.outer), gaps.inner, &mut out);
+        }
+        out
+    }
+
+    fn arrange_node(&self, n: NodeId, rect: Rect, inner: i32, out: &mut Vec<(WindowId, Rect)>) {
+        match &self.slot(n).node {
+            Node::Leaf { window } => out.push((*window, rect)),
+            Node::Split {
+                axis,
+                children,
+                weights,
+            } => {
+                let len = if *axis == Axis::Row { rect.w } else { rect.h };
+                let gap_total = inner * (children.len() as i32 - 1);
+                let avail = (len - gap_total).max(0);
+                let mut pos = 0;
+                for (i, (c, w)) in children.iter().zip(weights).enumerate() {
+                    let size = if i + 1 == children.len() {
+                        (len - pos).max(0)
+                    } else {
+                        (avail as f64 * w).floor() as i32
+                    };
+                    let r = match axis {
+                        Axis::Row => Rect::new(rect.x + pos, rect.y, size, rect.h),
+                        Axis::Column => Rect::new(rect.x, rect.y + pos, rect.w, size),
+                    };
+                    self.arrange_node(*c, r, inner, out);
+                    pos += size + inner;
+                }
+            }
+        }
+    }
+
+    /// Verifies the tree's invariants.
+    pub fn check(&self) -> Result<(), String> {
+        let mut seen_windows = std::collections::HashSet::new();
+        let mut reachable = 0usize;
+        if let Some(root) = self.root {
+            if self.parent(root).is_some() {
+                return Err("root has a parent".into());
+            }
+            let mut stack = vec![root];
+            while let Some(n) = stack.pop() {
+                reachable += 1;
+                match self.node(n) {
+                    Node::Leaf { window } => {
+                        if !seen_windows.insert(*window) {
+                            return Err(format!("window {window:?} appears twice"));
+                        }
+                    }
+                    Node::Split {
+                        children, weights, ..
+                    } => {
+                        if children.len() < 2 {
+                            return Err(format!("split {n:?} has {} children", children.len()));
+                        }
+                        if weights.len() != children.len() {
+                            return Err("weights/children length mismatch".into());
+                        }
+                        let sum: f64 = weights.iter().sum();
+                        if (sum - 1.0).abs() > 1e-6 || weights.iter().any(|w| *w <= 0.0) {
+                            return Err(format!("bad weights {weights:?}"));
+                        }
+                        for c in children {
+                            if self.parent(*c) != Some(n) {
+                                return Err(format!("child {c:?} has wrong parent"));
+                            }
+                            stack.push(*c);
+                        }
+                    }
+                }
+            }
+        }
+        let live = self.slots.iter().filter(|s| s.is_some()).count();
+        if live != reachable {
+            return Err(format!("{} leaked nodes", live - reachable));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Axis, Direction, Gaps, Rect};
+    use proptest::prelude::*;
+
+    const AREA: Rect = Rect::new(0, 0, 1280, 720);
+    const G: Gaps = Gaps { outer: 0, inner: 8 };
+    fn w(n: u64) -> WindowId {
+        WindowId(n)
+    }
+    fn rects(t: &Tree) -> Vec<(u64, Rect)> {
+        t.arrange(AREA, G).into_iter().map(|(id, r)| (id.0, r)).collect()
+    }
+
+    #[test]
+    fn one_window_fills_area() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        assert_eq!(rects(&t), vec![(1, AREA)]);
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn second_window_splits_wide_tile_side_by_side() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        t.insert(w(2), Some(w(1)), AREA, G);
+        assert_eq!(
+            rects(&t),
+            vec![(1, Rect::new(0, 0, 636, 720)), (2, Rect::new(644, 0, 636, 720))]
+        );
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn third_window_splits_tall_tile_top_bottom() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        t.insert(w(2), Some(w(1)), AREA, G);
+        t.insert(w(3), Some(w(2)), AREA, G);
+        assert_eq!(
+            rects(&t),
+            vec![
+                (1, Rect::new(0, 0, 636, 720)),
+                (2, Rect::new(644, 0, 636, 356)),
+                (3, Rect::new(644, 364, 636, 356)),
+            ]
+        );
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn close_gives_space_to_sibling() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        t.insert(w(2), Some(w(1)), AREA, G);
+        t.insert(w(3), Some(w(2)), AREA, G);
+        assert!(t.remove(w(3)));
+        assert_eq!(
+            rects(&t),
+            vec![(1, Rect::new(0, 0, 636, 720)), (2, Rect::new(644, 0, 636, 720))]
+        );
+        t.check().unwrap();
+        assert!(t.remove(w(1)));
+        assert_eq!(rects(&t), vec![(2, AREA)]);
+        assert!(t.remove(w(2)));
+        assert!(t.is_empty());
+        assert!(!t.remove(w(2)));
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn closing_middle_of_three_way_split_renormalises() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        t.insert(w(2), Some(w(1)), AREA, G);
+        t.insert_beside(w(4), w(2), Direction::Right);
+        assert_eq!(t.windows(), vec![w(1), w(2), w(4)]);
+        t.remove(w(2));
+        t.check().unwrap();
+        let r = rects(&t);
+        assert_eq!(r[0].1.w, 636);
+        assert_eq!(r[1].1.w, 636);
+    }
+
+    #[test]
+    fn outer_gap_shrinks_area() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        assert_eq!(
+            t.arrange(AREA, Gaps { outer: 10, inner: 8 }),
+            vec![(w(1), Rect::new(10, 10, 1260, 700))]
+        );
+    }
+
+    #[test]
+    fn flip_parent_turns_row_into_column() {
+        let mut t = Tree::new();
+        t.insert(w(1), None, AREA, G);
+        assert!(!t.flip_parent(w(1)));
+        t.insert(w(2), Some(w(1)), AREA, G);
+        assert_eq!(t.parent_axis(w(1)), Some(Axis::Row));
+        assert!(t.flip_parent(w(1)));
+        assert_eq!(t.parent_axis(w(2)), Some(Axis::Column));
+        assert_eq!(
+            rects(&t),
+            vec![(1, Rect::new(0, 0, 1280, 356)), (2, Rect::new(0, 364, 1280, 356))]
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Insert(usize),
+        Remove(usize),
+    }
+
+    fn ops() -> impl Strategy<Value = Vec<Op>> {
+        prop::collection::vec(
+            prop_oneof![
+                (0usize..64).prop_map(Op::Insert),
+                (0usize..64).prop_map(Op::Remove)
+            ],
+            0..40,
+        )
+    }
+
+    pub(crate) fn assert_tiling_sane(t: &Tree, area: Rect) {
+        t.check().unwrap();
+        let r = t.arrange(area, G);
+        for (i, (_, a)) in r.iter().enumerate() {
+            assert!(a.w >= 1 && a.h >= 1, "degenerate tile {a:?}");
+            assert!(
+                a.x >= area.x && a.y >= area.y && a.right() <= area.right() && a.bottom() <= area.bottom()
+            );
+            for (_, b) in &r[i + 1..] {
+                assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
+            }
+        }
+        // Every tile edge either touches the area's edge or faces another tile
+        // exactly one gap away: no unused strips.
+        for (_, a) in &r {
+            let right_ok = a.right() == area.right() || r.iter().any(|(_, b)| b.x == a.right() + G.inner);
+            let bottom_ok = a.bottom() == area.bottom() || r.iter().any(|(_, b)| b.y == a.bottom() + G.inner);
+            assert!(right_ok && bottom_ok, "tile {a:?} leaves a hole");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn random_insert_remove_keeps_invariants(ops in ops()) {
+            let mut t = Tree::new();
+            let mut next = 1u64;
+            for op in ops {
+                let ws = t.windows();
+                match op {
+                    Op::Insert(i) if ws.len() < 12 => {
+                        let target = if ws.is_empty() { None } else { Some(ws[i % ws.len()]) };
+                        t.insert(w(next), target, AREA, G);
+                        next += 1;
+                    }
+                    Op::Remove(i) if !ws.is_empty() => {
+                        prop_assert!(t.remove(ws[i % ws.len()]));
+                    }
+                    _ => {}
+                }
+                assert_tiling_sane(&t, AREA);
+            }
+        }
+    }
+}
