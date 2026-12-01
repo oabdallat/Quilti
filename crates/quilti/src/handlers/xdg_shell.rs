@@ -41,24 +41,11 @@ impl XdgShellHandler for Quilti {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self.toplevel_id(&surface) {
-            self.shell.workspace.set_maximized(id, true);
-        }
-        self.apply_layout();
-        if !surface.is_initial_configure_sent() {
-            return;
-        }
-        surface.send_configure();
+        self.request_state(&surface, Some(true), None);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self.toplevel_id(&surface) {
-            self.shell.workspace.set_maximized(id, false);
-        }
-        self.apply_layout();
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.request_state(&surface, Some(false), None);
     }
 
     fn fullscreen_request(
@@ -66,23 +53,11 @@ impl XdgShellHandler for Quilti {
         surface: ToplevelSurface,
         _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        if let Some(id) = self.toplevel_id(&surface) {
-            self.shell.workspace.set_fullscreen(id, true);
-        }
-        self.apply_layout();
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.request_state(&surface, None, Some(true));
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self.toplevel_id(&surface) {
-            self.shell.workspace.set_fullscreen(id, false);
-        }
-        self.apply_layout();
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.request_state(&surface, None, Some(false));
     }
 }
 

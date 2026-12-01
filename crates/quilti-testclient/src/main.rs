@@ -39,6 +39,8 @@ struct Args {
     exit_after: Option<Duration>,
     hide_after: Option<Duration>,
     show_after: Option<Duration>,
+    fullscreen: bool,
+    maximized: bool,
 }
 
 fn parse_args() -> Args {
@@ -52,6 +54,8 @@ fn parse_args() -> Args {
         exit_after: None,
         hide_after: None,
         show_after: None,
+        fullscreen: false,
+        maximized: false,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -72,6 +76,8 @@ fn parse_args() -> Args {
             "--min" => a.min = size(it.next()),
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
+            "--fullscreen" => a.fullscreen = true,
+            "--maximized" => a.maximized = true,
             "--exit-after-ms" => {
                 a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
             }
@@ -113,6 +119,13 @@ fn main() {
     window.set_app_id(args.app_id.clone());
     window.set_min_size(args.min);
     window.set_max_size(args.max);
+    // Like `mpv --fs`: ask for the state before the first commit.
+    if args.fullscreen {
+        window.set_fullscreen(None);
+    }
+    if args.maximized {
+        window.set_maximized();
+    }
     window.commit();
 
     let pool = SlotPool::new(400 * 300 * 4, &shm).expect("shm pool");

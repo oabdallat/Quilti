@@ -89,6 +89,11 @@ impl Workspace {
         self.tree.contains(id) || self.floating.iter().any(|f| f.id == id)
     }
 
+    /// Dialogs, fixed-size and rule-matched windows: they float and keep their size.
+    pub fn is_always_float(&self, id: WindowId) -> bool {
+        self.always_float.contains(&id)
+    }
+
     pub fn is_floating(&self, id: WindowId) -> bool {
         self.floating.iter().any(|f| f.id == id)
     }

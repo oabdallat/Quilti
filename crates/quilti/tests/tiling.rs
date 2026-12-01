@@ -155,3 +155,35 @@ fn min_size_larger_than_tile_is_stable() {
     assert!(s.configures(b).len() <= 4, "b: {:?}", s.configures(b));
     assert!(s.is_alive());
 }
+
+#[test]
+fn fullscreen_requested_before_first_commit() {
+    let mut s = Session::start();
+    open(&mut s, &["a"]);
+    let pid = s.client(&["--app-id", "mpv", "--fullscreen"]);
+    let w = s.wait_settled(2);
+    assert_eq!(rect(by_app(&w, "mpv")), (0, 0, 1280, 720));
+    let first = s.configures(pid).first().cloned().unwrap();
+    assert_eq!(
+        first["fullscreen"], true,
+        "the very first configure is already fullscreen"
+    );
+    let layers: Vec<Value> = s.tree()["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["layer"].clone())
+        .collect();
+    assert!(layers.contains(&Value::from("fullscreen")));
+}
+
+#[test]
+fn window_without_buffer_does_not_steal_focus_or_space() {
+    let mut s = Session::start();
+    open(&mut s, &["a"]);
+    s.client(&["--app-id", "ghost", "--no-buffer"]);
+    std::thread::sleep(Duration::from_millis(500));
+    let w = s.wait_settled(1);
+    assert_eq!(by_app(&w, "a")["focused"], true);
+    assert_eq!(rect(by_app(&w, "a")), (0, 0, 1280, 720));
+}

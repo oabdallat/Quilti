@@ -3,7 +3,7 @@
 //! The layout decides where every window goes; this module tells clients
 //! (configure: size + xdg states) and places them in the `Space`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use quilti_layout::{FloatRules, Gaps, Layer, Rect, WindowId, WindowInfo, Workspace, should_float};
 use smithay::{
@@ -25,9 +25,18 @@ pub struct Shell {
     pub float_rules: FloatRules,
     /// Toplevels that exist but are not in the `Space` (no buffer yet / unmapped).
     pub pending: Vec<Window>,
-    /// Floating windows that pick their own size (dialogs); centred once mapped.
-    pub self_sized: HashSet<WindowId>,
+    /// Decisions and requests for windows that are not mapped yet.
+    pub unmapped: HashMap<WindowId, Unmapped>,
     next_id: u64,
+}
+
+/// What we know about a window before it maps: whether it floats, and the
+/// maximize/fullscreen state it asked for (e.g. `mpv --fs` before its first frame).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unmapped {
+    pub float: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
 }
 
 impl Default for Shell {
@@ -36,7 +45,7 @@ impl Default for Shell {
             workspace: Workspace::new(Rect::default(), Gaps::default()),
             float_rules: FloatRules::default(),
             pending: Vec::new(),
-            self_sized: HashSet::new(),
+            unmapped: HashMap::new(),
             next_id: 1,
         }
     }
@@ -97,30 +106,46 @@ impl Quilti {
     }
 
     /// The first (bufferless) commit: app id, parent and size limits are known
-    /// now, so decide tiled vs floating and send the initial configure.
+    /// now, so decide tiled vs floating and send the initial configure sized by
+    /// a prediction. The window joins the real layout only when it maps, so a
+    /// window that never draws neither takes space nor steals focus.
     pub fn place_new_window(&mut self, window: &Window) {
         let Some(id) = Self::window_id(window) else { return };
-        if self.shell.workspace.contains(id) {
-            return;
-        }
         let info = window_info(window);
         let float = should_float(&info, &self.shell.float_rules);
-        tracing::info!(id = id.0, app_id = info.app_id, float, "placing window");
-        self.shell.workspace.add_window(id, float, None);
-        if self.shell.workspace.is_floating(id) {
-            self.shell.self_sized.insert(id);
-        }
-        self.apply_layout();
-        // apply_layout sends the configure only if something changed; the
-        // initial one must always go out.
-        if let Some(t) = window.toplevel()
-            && !t.is_initial_configure_sent()
-        {
-            t.send_configure();
+        let entry = self.shell.unmapped.entry(id).or_default();
+        entry.float = float;
+        let state = *entry;
+        tracing::info!(id = id.0, app_id = info.app_id, float, "new window configured");
+        if let Some(t) = window.toplevel() {
+            let mut predicted = self.shell.workspace.clone();
+            Self::join(&mut predicted, id, state);
+            if let Some(p) = predicted.placements().into_iter().find(|p| p.id == id) {
+                configure(
+                    t,
+                    p.rect,
+                    p.layer,
+                    true,
+                    p.layer == Layer::Floating && state.float,
+                );
+            }
+            if !t.is_initial_configure_sent() {
+                t.send_configure();
+            }
         }
     }
 
-    /// Moves a pending window into the space once it has a buffer.
+    /// Adds a window to a workspace with the state it asked for.
+    fn join(ws: &mut Workspace, id: WindowId, state: Unmapped) {
+        ws.add_window(id, state.float, None);
+        if state.fullscreen {
+            ws.set_fullscreen(id, true);
+        } else if state.maximized {
+            ws.set_maximized(id, true);
+        }
+    }
+
+    /// Moves a pending window into the space and the layout once it has a buffer.
     pub fn map_if_ready(&mut self, window: &Window) {
         if !Self::has_buffer(window) {
             return;
@@ -132,18 +157,58 @@ impl Quilti {
         let Some(id) = Self::window_id(&window) else {
             return;
         };
-        if !self.shell.workspace.contains(id) {
-            // Committed a buffer without the initial bufferless commit: place it now.
-            self.shell.pending.push(window.clone());
-            self.place_new_window(&window);
-            self.shell.pending.retain(|w| w != &window);
-        }
+        let state = match self.shell.unmapped.remove(&id) {
+            Some(state) => state,
+            // A buffer without the initial bufferless commit: decide now.
+            None => Unmapped {
+                float: should_float(&window_info(&window), &self.shell.float_rules),
+                ..Default::default()
+            },
+        };
+        Self::join(&mut self.shell.workspace, id, state);
         self.space.map_element(window.clone(), (0, 0), false);
-        if self.shell.self_sized.remove(&id) {
+        if self.shell.workspace.is_floating(id) && state.float {
             let size = window.geometry().size;
             self.shell.workspace.center_floating(id, (size.w, size.h));
         }
         self.apply_layout();
+    }
+
+    /// Records a maximize/fullscreen request; applies it if the window is mapped.
+    pub fn request_state(
+        &mut self,
+        surface: &ToplevelSurface,
+        maximized: Option<bool>,
+        fullscreen: Option<bool>,
+    ) {
+        let Some(id) = self.toplevel_id(surface) else {
+            return;
+        };
+        if self.shell.workspace.contains(id) {
+            if let Some(on) = fullscreen {
+                self.shell.workspace.set_fullscreen(id, on);
+            }
+            if let Some(on) = maximized {
+                self.shell.workspace.set_maximized(id, on);
+            }
+            self.apply_layout();
+        } else {
+            let entry = self.shell.unmapped.entry(id).or_default();
+            if let Some(on) = fullscreen {
+                entry.fullscreen = on;
+            }
+            if let Some(on) = maximized {
+                entry.maximized = on;
+            }
+            // Already configured once: tell the client about the new state.
+            if let Some(window) = self
+                .window_for_surface(surface.wl_surface())
+                .filter(|_| surface.is_initial_configure_sent())
+            {
+                self.place_new_window(&window);
+                surface.send_pending_configure();
+            }
+        }
     }
 
     /// The client hid its window (e.g. minimised to tray). Per xdg-shell it must
@@ -154,7 +219,7 @@ impl Quilti {
         self.space.unmap_elem(window);
         if let Some(id) = id {
             self.shell.workspace.remove_window(id);
-            self.shell.self_sized.remove(&id);
+            self.shell.unmapped.remove(&id);
         }
         if let Some(t) = window.toplevel() {
             with_states(t.wl_surface(), |states| {
@@ -181,7 +246,7 @@ impl Quilti {
         self.space.unmap_elem(&window);
         if let Some(id) = id {
             self.shell.workspace.remove_window(id);
-            self.shell.self_sized.remove(&id);
+            self.shell.unmapped.remove(&id);
         }
         self.apply_layout();
     }
@@ -197,7 +262,8 @@ impl Quilti {
             let Some(toplevel) = window.toplevel() else {
                 continue;
             };
-            let self_sized = self.shell.self_sized.contains(&p.id);
+            // Dialogs and other always-floating windows keep the size they chose.
+            let self_sized = p.layer == Layer::Floating && self.shell.workspace.is_always_float(p.id);
             configure(toplevel, p.rect, p.layer, p.focused, self_sized);
             if self.is_mapped(&window) {
                 let geo = window.geometry();
