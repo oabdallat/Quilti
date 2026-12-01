@@ -1,0 +1,670 @@
+//! A workspace: the tiling tree plus floating windows, focus and fullscreen.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{Direction, Gaps, Rect, Tree, WindowId};
+
+/// Where a window is drawn. Placements are returned bottom-to-top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Tiled,
+    Floating,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub id: WindowId,
+    pub rect: Rect,
+    pub layer: Layer,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Floating {
+    id: WindowId,
+    rect: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    /// Where tiles and maximized windows go (output minus panels).
+    area: Rect,
+    /// The whole output, for fullscreen windows.
+    output: Rect,
+    gaps: Gaps,
+    tiling: bool,
+    pub(crate) tree: Tree,
+    /// Bottom to top.
+    floating: Vec<Floating>,
+    /// Focus history; the last entry is the focused window.
+    focus: Vec<WindowId>,
+    maximized: Option<WindowId>,
+    fullscreen: Option<WindowId>,
+    /// Windows that float no matter what (dialogs, fixed-size, rules).
+    always_float: HashSet<WindowId>,
+    /// Last floating geometry, restored when a window floats again.
+    float_memory: HashMap<WindowId, Rect>,
+}
+
+impl Workspace {
+    pub fn new(area: Rect, gaps: Gaps) -> Workspace {
+        Workspace {
+            area,
+            output: area,
+            gaps,
+            tiling: true,
+            tree: Tree::new(),
+            floating: Vec::new(),
+            focus: Vec::new(),
+            maximized: None,
+            fullscreen: None,
+            always_float: HashSet::new(),
+            float_memory: HashMap::new(),
+        }
+    }
+
+    pub fn tiling(&self) -> bool {
+        self.tiling
+    }
+
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    pub fn set_area(&mut self, area: Rect) {
+        self.area = area;
+    }
+
+    pub fn set_output(&mut self, output: Rect) {
+        self.output = output;
+    }
+
+    pub fn set_gaps(&mut self, gaps: Gaps) {
+        self.gaps = gaps;
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        self.tree.contains(id) || self.floating.iter().any(|f| f.id == id)
+    }
+
+    pub fn is_floating(&self, id: WindowId) -> bool {
+        self.floating.iter().any(|f| f.id == id)
+    }
+
+    /// All windows, in focus-history order (oldest first).
+    pub fn windows(&self) -> Vec<WindowId> {
+        self.focus.clone()
+    }
+
+    pub fn focused(&self) -> Option<WindowId> {
+        self.focus.last().copied()
+    }
+
+    fn centered(&self, size: (i32, i32)) -> Rect {
+        let w = size.0.clamp(1, self.area.w.max(1));
+        let h = size.1.clamp(1, self.area.h.max(1));
+        Rect::new(
+            self.area.x + (self.area.w - w) / 2,
+            self.area.y + (self.area.h - h) / 2,
+            w,
+            h,
+        )
+    }
+
+    fn default_float_rect(&self, id: WindowId, size_hint: Option<(i32, i32)>) -> Rect {
+        if let Some(r) = self.float_memory.get(&id) {
+            return *r;
+        }
+        let size = size_hint.unwrap_or((self.area.w * 6 / 10, self.area.h * 6 / 10));
+        self.centered(size)
+    }
+
+    fn last_focused_tiled(&self) -> Option<WindowId> {
+        self.focus
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.tree.contains(*id))
+    }
+
+    /// Adds a window: tiled (splitting the focused tile) unless `float` is set or
+    /// tiling is off. The new window gets focus.
+    pub fn add_window(&mut self, id: WindowId, float: bool, size_hint: Option<(i32, i32)>) {
+        if self.contains(id) {
+            return;
+        }
+        if float {
+            self.always_float.insert(id);
+        }
+        if float || !self.tiling {
+            let rect = self.default_float_rect(id, size_hint);
+            self.floating.push(Floating { id, rect });
+        } else {
+            let target = self.last_focused_tiled();
+            self.tree.insert(id, target, self.area, self.gaps);
+        }
+        self.focus.push(id);
+        self.focus(id);
+    }
+
+    pub fn remove_window(&mut self, id: WindowId) {
+        self.tree.remove(id);
+        self.floating.retain(|f| f.id != id);
+        self.focus.retain(|f| *f != id);
+        self.always_float.remove(&id);
+        self.float_memory.remove(&id);
+        if self.maximized == Some(id) {
+            self.maximized = None;
+        }
+        if self.fullscreen == Some(id) {
+            self.fullscreen = None;
+        }
+    }
+
+    /// Focuses `id`, raising it if floating. Focusing another window ends a
+    /// maximized state; fullscreen survives only for floating (dialog) windows,
+    /// so nothing ever stays hidden behind a fullscreen window by accident.
+    pub fn focus(&mut self, id: WindowId) {
+        if !self.contains(id) {
+            return;
+        }
+        self.focus.retain(|f| *f != id);
+        self.focus.push(id);
+        if let Some(pos) = self.floating.iter().position(|f| f.id == id) {
+            let f = self.floating.remove(pos);
+            self.floating.push(f);
+        }
+        if self.maximized.is_some_and(|m| m != id) {
+            self.maximized = None;
+        }
+        if self.fullscreen.is_some_and(|f| f != id) && !self.is_floating(id) {
+            self.fullscreen = None;
+        }
+    }
+
+    /// Moves focus to the nearest window in `dir`. Returns false if there is none.
+    pub fn focus_dir(&mut self, dir: Direction) -> bool {
+        let placements = self.placements();
+        let Some(cur) = placements.iter().find(|p| p.focused).map(|p| p.rect) else {
+            return false;
+        };
+        let rank = |id: WindowId| self.focus.iter().position(|f| *f == id).unwrap_or(0);
+        let best = placements
+            .iter()
+            .filter(|p| !p.focused)
+            .filter_map(|p| {
+                let r = p.rect;
+                let (c, f) = (r.center(), cur.center());
+                let (ahead, dist, overlap) = match dir {
+                    Direction::Left => (
+                        c.0 < f.0 && r.x < cur.x,
+                        cur.x - r.right(),
+                        r.y < cur.bottom() && cur.y < r.bottom(),
+                    ),
+                    Direction::Right => (
+                        c.0 > f.0 && r.right() > cur.right(),
+                        r.x - cur.right(),
+                        r.y < cur.bottom() && cur.y < r.bottom(),
+                    ),
+                    Direction::Up => (
+                        c.1 < f.1 && r.y < cur.y,
+                        cur.y - r.bottom(),
+                        r.x < cur.right() && cur.x < r.right(),
+                    ),
+                    Direction::Down => (
+                        c.1 > f.1 && r.bottom() > cur.bottom(),
+                        r.y - cur.bottom(),
+                        r.x < cur.right() && cur.x < r.right(),
+                    ),
+                };
+                ahead.then_some((p.id, !overlap, dist.max(0), std::cmp::Reverse(rank(p.id))))
+            })
+            .min_by_key(|(_, no_overlap, dist, recency)| (*no_overlap, *dist, *recency));
+        match best {
+            Some((id, ..)) => {
+                self.focus(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Float the focused tiled window, or tile the focused floating one.
+    pub fn toggle_float(&mut self) {
+        let Some(id) = self.focused() else { return };
+        if self.tree.contains(id) {
+            let rect = self.default_float_rect(id, None);
+            self.tree.remove(id);
+            self.floating.push(Floating { id, rect });
+        } else if self.tiling {
+            if let Some(pos) = self.floating.iter().position(|f| f.id == id) {
+                let f = self.floating.remove(pos);
+                self.float_memory.insert(id, f.rect);
+            }
+            self.always_float.remove(&id);
+            let target = self.last_focused_tiled();
+            self.tree.insert(id, target, self.area, self.gaps);
+        }
+    }
+
+    /// Auto-tiling on/off for this workspace (Super+Y).
+    pub fn toggle_tiling(&mut self) {
+        if self.tiling {
+            for (id, rect) in self.tree.arrange(self.area, self.gaps) {
+                self.floating.insert(0, Floating { id, rect });
+            }
+            self.tree = Tree::new();
+            self.tiling = false;
+        } else {
+            self.tiling = true;
+            let order: Vec<WindowId> = self.focus.clone();
+            let mut last = None;
+            for id in order {
+                if self.always_float.contains(&id) {
+                    continue;
+                }
+                if let Some(pos) = self.floating.iter().position(|f| f.id == id) {
+                    let f = self.floating.remove(pos);
+                    self.float_memory.insert(id, f.rect);
+                    self.tree.insert(id, last, self.area, self.gaps);
+                    last = Some(id);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_maximize(&mut self) {
+        let Some(id) = self.focused() else { return };
+        self.maximized = if self.maximized == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
+    }
+
+    pub fn set_maximized(&mut self, id: WindowId, on: bool) {
+        if !self.contains(id) {
+            return;
+        }
+        if on {
+            self.focus(id);
+            self.maximized = Some(id);
+        } else if self.maximized == Some(id) {
+            self.maximized = None;
+        }
+    }
+
+    pub fn set_fullscreen(&mut self, id: WindowId, on: bool) {
+        if !self.contains(id) {
+            return;
+        }
+        if on {
+            self.focus(id);
+            self.fullscreen = Some(id);
+        } else if self.fullscreen == Some(id) {
+            self.fullscreen = None;
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        if let Some(id) = self.focused() {
+            let on = self.fullscreen != Some(id);
+            self.set_fullscreen(id, on);
+        }
+    }
+
+    pub fn toggle_orientation(&mut self) {
+        if let Some(id) = self.focused() {
+            self.tree.flip_parent(id);
+        }
+    }
+
+    /// Every window's rectangle and layer, bottom to top.
+    pub fn placements(&self) -> Vec<Placement> {
+        let focused = self.focused();
+        let special = |id: WindowId| self.maximized == Some(id) || self.fullscreen == Some(id);
+        let mut out: Vec<Placement> = Vec::with_capacity(self.focus.len());
+        let mk = |id, rect, layer| Placement {
+            id,
+            rect,
+            layer,
+            focused: focused == Some(id),
+        };
+        for (id, rect) in self.tree.arrange(self.area, self.gaps) {
+            if !special(id) {
+                out.push(mk(id, rect, Layer::Tiled));
+            }
+        }
+        let mut above_fullscreen = Vec::new();
+        for f in &self.floating {
+            if special(f.id) {
+                continue;
+            }
+            // Floating windows focused after the fullscreen one (its dialogs) go above it.
+            let fs_rank = self
+                .fullscreen
+                .and_then(|fs| self.focus.iter().position(|x| *x == fs));
+            let rank = self.focus.iter().position(|x| *x == f.id);
+            if fs_rank.is_some() && rank > fs_rank {
+                above_fullscreen.push(mk(f.id, f.rect, Layer::Floating));
+            } else {
+                out.push(mk(f.id, f.rect, Layer::Floating));
+            }
+        }
+        if let Some(id) = self.maximized.filter(|m| self.fullscreen != Some(*m)) {
+            out.push(mk(id, self.area, Layer::Maximized));
+        }
+        if let Some(id) = self.fullscreen {
+            out.push(mk(id, self.output, Layer::Fullscreen));
+        }
+        out.extend(above_fullscreen);
+        out
+    }
+
+    /// Verifies invariants: every window is tiled xor floating, focus history
+    /// holds exactly the workspace's windows, special states point at members.
+    pub fn check(&self) -> Result<(), String> {
+        self.tree.check()?;
+        let tiled: HashSet<WindowId> = self.tree.windows().into_iter().collect();
+        let floating: HashSet<WindowId> = self.floating.iter().map(|f| f.id).collect();
+        if self.floating.len() != floating.len() {
+            return Err("window floating twice".into());
+        }
+        if let Some(both) = tiled.intersection(&floating).next() {
+            return Err(format!("{both:?} both tiled and floating"));
+        }
+        let all: HashSet<WindowId> = tiled.union(&floating).copied().collect();
+        let focus: HashSet<WindowId> = self.focus.iter().copied().collect();
+        if focus != all || self.focus.len() != all.len() {
+            return Err(format!("focus history {:?} != windows {all:?}", self.focus));
+        }
+        if !self.tiling && !tiled.is_empty() {
+            return Err("tiled windows while tiling is off".into());
+        }
+        for special in [self.maximized, self.fullscreen].into_iter().flatten() {
+            if !all.contains(&special) {
+                return Err(format!("special state on missing window {special:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Direction, Gaps, Rect, WindowId};
+    use proptest::prelude::*;
+
+    const AREA: Rect = Rect::new(0, 0, 1280, 720);
+    fn w(n: u64) -> WindowId {
+        WindowId(n)
+    }
+    fn ws() -> Workspace {
+        Workspace::new(AREA, Gaps::default())
+    }
+    fn place(ws: &Workspace, id: u64) -> Placement {
+        *ws.placements().iter().find(|p| p.id == w(id)).expect("placed")
+    }
+    /// 1 | [2 / 3]
+    fn three() -> Workspace {
+        let mut ws = ws();
+        for i in 1..=3 {
+            ws.add_window(w(i), false, None);
+        }
+        ws
+    }
+
+    #[test]
+    fn new_window_is_focused() {
+        let mut ws = ws();
+        ws.add_window(w(1), false, None);
+        ws.add_window(w(2), false, None);
+        assert_eq!(ws.focused(), Some(w(2)));
+        assert!(place(&ws, 2).focused);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn close_focuses_previous() {
+        let mut ws = three();
+        ws.focus(w(1));
+        ws.remove_window(w(1));
+        assert_eq!(ws.focused(), Some(w(3)));
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn focus_right_picks_most_recent_in_column() {
+        let mut ws = three();
+        ws.focus(w(3));
+        ws.focus(w(1));
+        assert!(ws.focus_dir(Direction::Right));
+        assert_eq!(ws.focused(), Some(w(3)));
+        ws.focus(w(2));
+        ws.focus(w(1));
+        assert!(ws.focus_dir(Direction::Right));
+        assert_eq!(ws.focused(), Some(w(2)));
+    }
+
+    #[test]
+    fn focus_left_and_edges() {
+        let mut ws = three();
+        assert!(ws.focus_dir(Direction::Left));
+        assert_eq!(ws.focused(), Some(w(1)));
+        assert!(!ws.focus_dir(Direction::Up));
+        assert!(!ws.focus_dir(Direction::Left));
+        assert_eq!(ws.focused(), Some(w(1)));
+        ws.focus(w(3));
+        assert!(ws.focus_dir(Direction::Up));
+        assert_eq!(ws.focused(), Some(w(2)));
+    }
+
+    #[test]
+    fn float_and_unfloat_roundtrip() {
+        let mut ws = ws();
+        ws.add_window(w(1), false, None);
+        ws.add_window(w(2), false, None);
+        let tiled = place(&ws, 2).rect;
+        ws.toggle_float();
+        assert_eq!(place(&ws, 2).layer, Layer::Floating);
+        assert_eq!(place(&ws, 1).rect, AREA);
+        ws.toggle_float();
+        assert_eq!(place(&ws, 2).layer, Layer::Tiled);
+        assert_eq!(place(&ws, 2).rect, tiled);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn toggle_tiling_off_keeps_positions() {
+        let mut ws = three();
+        let before: Vec<Rect> = (1..=3).map(|i| place(&ws, i).rect).collect();
+        ws.toggle_tiling();
+        assert!(!ws.tiling());
+        for i in 1..=3 {
+            assert_eq!(place(&ws, i).layer, Layer::Floating);
+            assert_eq!(place(&ws, i).rect, before[i as usize - 1]);
+        }
+        ws.toggle_tiling();
+        assert!(ws.tiling());
+        assert!((1..=3).all(|i| place(&ws, i).layer == Layer::Tiled));
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn new_window_floats_when_tiling_off() {
+        let mut ws = ws();
+        ws.toggle_tiling();
+        ws.add_window(w(1), false, Some((400, 300)));
+        assert_eq!(place(&ws, 1).layer, Layer::Floating);
+        assert_eq!(place(&ws, 1).rect, Rect::new(440, 210, 400, 300));
+    }
+
+    #[test]
+    fn toggle_tiling_keeps_always_float() {
+        let mut ws = ws();
+        ws.add_window(w(1), false, None);
+        ws.add_window(w(2), true, Some((300, 200)));
+        assert_eq!(place(&ws, 2).layer, Layer::Floating);
+        assert_eq!(place(&ws, 2).rect, Rect::new(490, 260, 300, 200));
+        ws.toggle_tiling();
+        ws.toggle_tiling();
+        assert_eq!(place(&ws, 2).layer, Layer::Floating);
+        assert_eq!(place(&ws, 1).layer, Layer::Tiled);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn floating_without_hint_is_centred_at_60_percent() {
+        let mut ws = ws();
+        ws.add_window(w(1), true, None);
+        assert_eq!(place(&ws, 1).rect, Rect::new(256, 144, 768, 432));
+    }
+
+    #[test]
+    fn maximize_covers_area_above_tiles() {
+        let mut ws = three();
+        ws.toggle_maximize();
+        let p = ws.placements();
+        let last = p.last().unwrap();
+        assert_eq!((last.id, last.rect, last.layer), (w(3), AREA, Layer::Maximized));
+        ws.toggle_maximize();
+        assert_eq!(place(&ws, 3).layer, Layer::Tiled);
+    }
+
+    #[test]
+    fn focusing_another_window_unmaximizes() {
+        let mut ws = three();
+        ws.toggle_maximize();
+        ws.focus(w(1));
+        assert_eq!(place(&ws, 3).layer, Layer::Tiled);
+    }
+
+    #[test]
+    fn close_maximized_clears_state() {
+        let mut ws = three();
+        ws.toggle_maximize();
+        ws.remove_window(w(3));
+        assert!(ws.placements().iter().all(|p| p.layer == Layer::Tiled));
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn fullscreen_covers_output() {
+        let mut ws = three();
+        let output = Rect::new(0, 0, 1280, 760);
+        ws.set_output(output);
+        ws.set_fullscreen(w(2), true);
+        let last = *ws.placements().last().unwrap();
+        assert_eq!(
+            (last.id, last.rect, last.layer),
+            (w(2), output, Layer::Fullscreen)
+        );
+        assert_eq!(ws.focused(), Some(w(2)));
+        ws.set_fullscreen(w(2), false);
+        assert_eq!(place(&ws, 2).layer, Layer::Tiled);
+    }
+
+    #[test]
+    fn dialog_of_fullscreen_app_keeps_fullscreen() {
+        let mut ws = three();
+        ws.set_fullscreen(w(2), true);
+        ws.add_window(w(9), true, Some((300, 200)));
+        assert_eq!(place(&ws, 2).layer, Layer::Fullscreen);
+        let p = ws.placements();
+        assert_eq!(p.last().unwrap().id, w(9), "dialog above the fullscreen window");
+        ws.add_window(w(10), false, None);
+        assert_eq!(
+            place(&ws, 2).layer,
+            Layer::Tiled,
+            "a new tiled window ends fullscreen"
+        );
+    }
+
+    #[test]
+    fn remove_fullscreen_window() {
+        let mut ws = three();
+        ws.set_fullscreen(w(2), true);
+        ws.remove_window(w(2));
+        assert!(ws.placements().iter().all(|p| p.layer == Layer::Tiled));
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn toggle_orientation_flips_focused_split() {
+        let mut ws = three();
+        ws.toggle_orientation();
+        assert_eq!(place(&ws, 2).rect, Rect::new(644, 0, 314, 720));
+    }
+
+    #[test]
+    fn focus_raises_floating() {
+        let mut ws = ws();
+        ws.add_window(w(1), true, None);
+        ws.add_window(w(2), true, None);
+        ws.focus(w(1));
+        assert_eq!(ws.placements().last().unwrap().id, w(1));
+    }
+
+    #[derive(Debug, Clone)]
+    enum Cmd {
+        Add(bool),
+        Remove(usize),
+        Focus(usize),
+        FocusDir(u8),
+        Float,
+        Tiling,
+        Maximize,
+        Fullscreen(usize, bool),
+        Orientation,
+    }
+
+    fn cmds() -> impl Strategy<Value = Vec<Cmd>> {
+        prop::collection::vec(
+            prop_oneof![
+                any::<bool>().prop_map(Cmd::Add),
+                (0usize..32).prop_map(Cmd::Remove),
+                (0usize..32).prop_map(Cmd::Focus),
+                (0u8..4).prop_map(Cmd::FocusDir),
+                Just(Cmd::Float),
+                Just(Cmd::Tiling),
+                Just(Cmd::Maximize),
+                ((0usize..32), any::<bool>()).prop_map(|(i, b)| Cmd::Fullscreen(i, b)),
+                Just(Cmd::Orientation),
+            ],
+            0..60,
+        )
+    }
+
+    pub(crate) fn dir(n: u8) -> Direction {
+        [Direction::Left, Direction::Right, Direction::Up, Direction::Down][n as usize % 4]
+    }
+
+    proptest! {
+        #[test]
+        fn random_workspace_commands(cmds in cmds()) {
+            let mut ws = ws();
+            let mut next = 1;
+            for c in cmds {
+                let ids = ws.windows();
+                let pick = |i: usize| ids[i % ids.len()];
+                match c {
+                    Cmd::Add(f) if ids.len() < 12 => { ws.add_window(w(next), f, None); next += 1; }
+                    Cmd::Remove(i) if !ids.is_empty() => ws.remove_window(pick(i)),
+                    Cmd::Focus(i) if !ids.is_empty() => ws.focus(pick(i)),
+                    Cmd::FocusDir(d) => { ws.focus_dir(dir(d)); }
+                    Cmd::Float => ws.toggle_float(),
+                    Cmd::Tiling => ws.toggle_tiling(),
+                    Cmd::Maximize => ws.toggle_maximize(),
+                    Cmd::Fullscreen(i, on) if !ids.is_empty() => ws.set_fullscreen(pick(i), on),
+                    Cmd::Orientation => ws.toggle_orientation(),
+                    _ => {}
+                }
+                if let Err(e) = ws.check() { panic!("{e}"); }
+                prop_assert_eq!(ws.placements().len(), ws.windows().len());
+            }
+        }
+    }
+}

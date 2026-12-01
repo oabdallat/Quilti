@@ -5,7 +5,11 @@
 //! side; closing a window gives its space back to its siblings.
 
 pub mod geometry;
+pub mod rules;
 pub mod tree;
+pub mod workspace;
 
 pub use geometry::{Axis, Direction, Gaps, Rect};
+pub use rules::{FloatRules, WindowInfo, should_float};
 pub use tree::{Tree, WindowId};
+pub use workspace::{Layer, Placement, Workspace};
