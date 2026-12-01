@@ -4,6 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{Direction, Gaps, Rect, Tree, WindowId};
 
+/// A stack's window area: its tile minus the tab bar.
+fn below_bar(r: Rect) -> Rect {
+    let bar = crate::TAB_BAR_HEIGHT.min(r.h - 1).max(0);
+    Rect::new(r.x, r.y + bar, r.w, r.h - bar)
+}
+
 /// Where a window is drawn. Placements are returned bottom-to-top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
@@ -11,6 +17,16 @@ pub enum Layer {
     Floating,
     Maximized,
     Fullscreen,
+    /// An inactive tab of a stack: not drawn.
+    Hidden,
+}
+
+/// A stack's tab bar, for drawing tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackInfo {
+    pub bar: Rect,
+    pub windows: Vec<WindowId>,
+    pub active: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +198,7 @@ impl Workspace {
         }
         self.focus.retain(|f| *f != id);
         self.focus.push(id);
+        self.tree.set_active(id);
         if let Some(pos) = self.floating.iter().position(|f| f.id == id) {
             let f = self.floating.remove(pos);
             self.floating.push(f);
@@ -196,7 +213,19 @@ impl Workspace {
 
     /// Moves focus to the nearest window in `dir`. Returns false if there is none.
     pub fn focus_dir(&mut self, dir: Direction) -> bool {
-        let placements = self.placements();
+        // Inside a stack, Left/Right switch tabs before leaving it.
+        if let Some(id) = self.focused()
+            && dir.axis() == crate::Axis::Row
+            && let Some(tab) = self.tree.stack_step(id, dir.forward())
+        {
+            self.focus(tab);
+            return true;
+        }
+        let placements: Vec<Placement> = self
+            .placements()
+            .into_iter()
+            .filter(|p| p.layer != Layer::Hidden)
+            .collect();
         let Some(cur) = placements.iter().find(|p| p.focused).map(|p| p.rect) else {
             return false;
         };
@@ -380,11 +409,26 @@ impl Workspace {
             layer,
             focused: focused == Some(id),
         };
-        for (id, rect) in self.tree.arrange(self.area, self.gaps) {
-            if !special(id) {
-                out.push(mk(id, rect, Layer::Tiled));
+        let mut hidden = Vec::new();
+        for tile in self.tree.tiles(self.area, self.gaps) {
+            let rect = if tile.stacked {
+                below_bar(tile.rect)
+            } else {
+                tile.rect
+            };
+            for (i, id) in tile.windows.iter().enumerate() {
+                if special(*id) {
+                    continue;
+                }
+                if i == tile.active {
+                    out.push(mk(*id, rect, Layer::Tiled));
+                } else {
+                    hidden.push(mk(*id, rect, Layer::Hidden));
+                }
             }
         }
+        // Hidden tabs first: they are never drawn, so their order doesn't matter.
+        out.splice(0..0, hidden);
         let mut above_fullscreen = Vec::new();
         for f in &self.floating {
             if special(f.id) {
@@ -409,6 +453,27 @@ impl Workspace {
         }
         out.extend(above_fullscreen);
         out
+    }
+
+    /// Tab bars of the stacks on this workspace.
+    pub fn stacks(&self) -> Vec<StackInfo> {
+        self.tree
+            .tiles(self.area, self.gaps)
+            .into_iter()
+            .filter(|t| t.stacked && !t.windows.iter().any(|w| self.fullscreen == Some(*w)))
+            .map(|t| StackInfo {
+                bar: Rect::new(t.rect.x, t.rect.y, t.rect.w, crate::TAB_BAR_HEIGHT.min(t.rect.h)),
+                windows: t.windows,
+                active: t.active,
+            })
+            .collect()
+    }
+
+    /// Super+S: stack the focused window, or unstack its stack.
+    pub fn toggle_stack(&mut self) {
+        if let Some(id) = self.focused().filter(|id| self.tree.contains(*id)) {
+            self.tree.toggle_stack(id, self.area, self.gaps);
+        }
     }
 
     /// Verifies invariants: every window is tiled xor floating, focus history
@@ -667,6 +732,8 @@ mod tests {
         Maximize,
         Fullscreen(usize, bool),
         Orientation,
+        Stack,
+        Move(u8),
     }
 
     fn cmds() -> impl Strategy<Value = Vec<Cmd>> {
@@ -681,6 +748,8 @@ mod tests {
                 Just(Cmd::Maximize),
                 ((0usize..32), any::<bool>()).prop_map(|(i, b)| Cmd::Fullscreen(i, b)),
                 Just(Cmd::Orientation),
+                Just(Cmd::Stack),
+                (0u8..4).prop_map(Cmd::Move),
             ],
             0..60,
         )
@@ -708,6 +777,8 @@ mod tests {
                     Cmd::Maximize => ws.toggle_maximize(),
                     Cmd::Fullscreen(i, on) if !ids.is_empty() => ws.set_fullscreen(pick(i), on),
                     Cmd::Orientation => ws.toggle_orientation(),
+                    Cmd::Stack => ws.toggle_stack(),
+                    Cmd::Move(d) => { ws.move_dir(dir(d)); }
                     _ => {}
                 }
                 if let Err(e) = ws.check() { panic!("{e}"); }
@@ -741,5 +812,116 @@ mod tests {
         ws.add_window(w(2), false, None);
         ws.center_floating(w(2), (10, 10));
         assert_eq!(place(&ws, 2).layer, Layer::Tiled, "only floating windows move");
+    }
+
+    // ---- stacks ----------------------------------------------------------
+
+    const BAR: i32 = crate::TAB_BAR_HEIGHT;
+
+    /// 1 | [2 / S[3]]
+    fn with_stack() -> Workspace {
+        let mut ws = three();
+        ws.toggle_stack();
+        ws
+    }
+
+    #[test]
+    fn super_s_makes_stack_of_one() {
+        let ws = with_stack();
+        assert_eq!(ws.describe(), "Row[1,Col[2,S[3]]]");
+        assert_eq!(place(&ws, 3).rect, Rect::new(644, 364 + BAR, 636, 356 - BAR));
+        let stacks = ws.stacks();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].bar, Rect::new(644, 364, 636, BAR));
+        assert_eq!((stacks[0].windows.clone(), stacks[0].active), (vec![w(3)], 0));
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn new_window_joins_focused_stack() {
+        let mut ws = with_stack();
+        ws.add_window(w(4), false, None);
+        assert_eq!(ws.describe(), "Row[1,Col[2,S[3,4]]]");
+        assert_eq!(ws.focused(), Some(w(4)));
+        assert_eq!(place(&ws, 3).layer, Layer::Hidden);
+        assert_eq!(place(&ws, 4).layer, Layer::Tiled);
+        assert_eq!(place(&ws, 4).rect, place(&ws, 3).rect);
+    }
+
+    #[test]
+    fn move_into_stack_joins() {
+        let mut ws = with_stack();
+        ws.focus(w(2));
+        ws.move_dir(Direction::Down);
+        assert_eq!(ws.describe(), "Row[1,S[3,2]]");
+        assert_eq!(
+            place(&ws, 2).layer,
+            Layer::Tiled,
+            "moved window is the active tab"
+        );
+        assert_eq!(place(&ws, 3).layer, Layer::Hidden);
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn focus_cycles_tabs_then_leaves() {
+        let mut ws = with_stack();
+        ws.add_window(w(4), false, None);
+        assert!(ws.focus_dir(Direction::Left));
+        assert_eq!(ws.focused(), Some(w(3)), "first Left switches tab");
+        assert_eq!(place(&ws, 3).layer, Layer::Tiled);
+        assert!(ws.focus_dir(Direction::Left));
+        assert_eq!(ws.focused(), Some(w(1)), "then focus leaves the stack");
+        assert!(ws.focus_dir(Direction::Right));
+        assert_eq!(ws.focused(), Some(w(3)), "back into the stack's active tab");
+    }
+
+    #[test]
+    fn move_within_and_out_of_stack() {
+        let mut ws = with_stack();
+        ws.add_window(w(4), false, None);
+        ws.move_dir(Direction::Left);
+        assert_eq!(ws.describe(), "Row[1,Col[2,S[4,3]]]", "Left reorders tabs");
+        ws.move_dir(Direction::Left);
+        assert_eq!(
+            ws.describe(),
+            "Row[1,Col[2,Row[4,S[3]]]]",
+            "at the first tab Left pops it out"
+        );
+        ws.check().unwrap();
+        ws.focus(w(3));
+        ws.move_dir(Direction::Up);
+        assert_eq!(
+            ws.describe(),
+            "Row[1,Col[2,S[3],4]]",
+            "a stack of one moves as a tile"
+        );
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn close_active_tab() {
+        let mut ws = with_stack();
+        ws.add_window(w(4), false, None);
+        ws.remove_window(w(4));
+        assert_eq!(
+            ws.describe(),
+            "Row[1,Col[2,S[3]]]",
+            "a stack of one stays a stack"
+        );
+        assert_eq!(place(&ws, 3).layer, Layer::Tiled);
+        ws.remove_window(w(3));
+        assert_eq!(ws.describe(), "Row[1,2]");
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn unstack_splits() {
+        let mut ws = with_stack();
+        ws.add_window(w(4), false, None);
+        ws.toggle_stack();
+        assert_eq!(ws.describe(), "Row[1,Col[2,Row[3,4]]]");
+        assert!(ws.stacks().is_empty());
+        ws.check().unwrap();
     }
 }

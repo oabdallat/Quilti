@@ -24,6 +24,11 @@ pub(crate) enum Node {
     Leaf {
         window: WindowId,
     },
+    /// Tabbed windows sharing one tile; only `active` is shown.
+    Stack {
+        windows: Vec<WindowId>,
+        active: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,7 @@ impl Tree {
     fn collect_windows(&self, n: NodeId, out: &mut Vec<WindowId>) {
         match &self.slot(n).node {
             Node::Leaf { window } => out.push(*window),
+            Node::Stack { windows, .. } => out.extend(windows.iter().copied()),
             Node::Split { children, .. } => {
                 for c in children {
                     self.collect_windows(*c, out);
@@ -109,12 +115,17 @@ impl Tree {
         self.free.push(n.0);
     }
 
+    /// The tile node (leaf or stack) holding `id`.
     pub(crate) fn leaf_of(&self, id: WindowId) -> Option<NodeId> {
         self.slots.iter().enumerate().find_map(|(i, s)| match s {
             Some(Slot {
                 node: Node::Leaf { window },
                 ..
             }) if *window == id => Some(NodeId(i)),
+            Some(Slot {
+                node: Node::Stack { windows, .. },
+                ..
+            }) if windows.contains(&id) => Some(NodeId(i)),
             _ => None,
         })
     }
@@ -123,7 +134,7 @@ impl Tree {
         let p = self.parent(n)?;
         match &self.slot(p).node {
             Node::Split { children, .. } => children.iter().position(|c| *c == n).map(|i| (p, i)),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
@@ -293,6 +304,15 @@ impl Tree {
             self.leaf_of(t)
                 .zip(rects.iter().find(|(w, _)| *w == t).map(|(_, r)| *r))
         });
+        if let Some((node, _)) = target
+            && let Node::Stack { windows, active } = &mut self.slot_mut(node).node
+        {
+            // A new window opened from a stack becomes its newest tab.
+            windows.push(new);
+            *active = windows.len() - 1;
+            self.release(leaf);
+            return;
+        }
         match target {
             Some((node, rect)) => {
                 let axis = if rect.w > rect.h { Axis::Row } else { Axis::Column };
@@ -342,6 +362,16 @@ impl Tree {
         let Some(leaf) = self.leaf_of(id) else {
             return false;
         };
+        if let Node::Stack { windows, active } = &mut self.slot_mut(leaf).node
+            && windows.len() > 1
+        {
+            let idx = windows.iter().position(|w| *w == id).unwrap_or(0);
+            windows.remove(idx);
+            if idx < *active || *active >= windows.len() {
+                *active = active.saturating_sub(1);
+            }
+            return true;
+        }
         self.detach(leaf);
         self.release(leaf);
         true
@@ -351,7 +381,7 @@ impl Tree {
         let p = self.parent(self.leaf_of(id)?)?;
         match self.node(p) {
             Node::Split { axis, .. } => Some(*axis),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
@@ -380,6 +410,7 @@ impl Tree {
     fn arrange_node(&self, n: NodeId, rect: Rect, inner: i32, out: &mut Vec<(WindowId, Rect)>) {
         match &self.slot(n).node {
             Node::Leaf { window } => out.push((*window, rect)),
+            Node::Stack { windows, .. } => out.extend(windows.iter().map(|w| (*w, rect))),
             Node::Split {
                 axis,
                 children,
@@ -427,6 +458,16 @@ impl Tree {
                             return Err(format!("window {window:?} appears twice"));
                         }
                     }
+                    Node::Stack { windows, active } => {
+                        if windows.is_empty() || *active >= windows.len() {
+                            return Err(format!("bad stack {windows:?} active {active}"));
+                        }
+                        for window in windows {
+                            if !seen_windows.insert(*window) {
+                                return Err(format!("window {window:?} appears twice"));
+                            }
+                        }
+                    }
                     Node::Split {
                         children, weights, ..
                     } => {
@@ -458,6 +499,149 @@ impl Tree {
     }
 }
 
+/// A tile as laid out: one window, or a stack of tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileRect {
+    pub windows: Vec<WindowId>,
+    pub active: usize,
+    pub stacked: bool,
+    pub rect: Rect,
+}
+
+impl Tree {
+    /// Tiles (not windows) with their rectangles, in tree order.
+    pub fn tiles(&self, area: Rect, gaps: Gaps) -> Vec<TileRect> {
+        let rects = self.arrange(area, gaps);
+        let mut out = Vec::new();
+        let mut i = 0;
+        let mut nodes = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_tiles(root, &mut nodes);
+        }
+        for n in nodes {
+            match self.node(n) {
+                Node::Leaf { window } => {
+                    out.push(TileRect {
+                        windows: vec![*window],
+                        active: 0,
+                        stacked: false,
+                        rect: rects[i].1,
+                    });
+                    i += 1;
+                }
+                Node::Stack { windows, active } => {
+                    out.push(TileRect {
+                        windows: windows.clone(),
+                        active: *active,
+                        stacked: true,
+                        rect: rects[i].1,
+                    });
+                    i += windows.len();
+                }
+                Node::Split { .. } => {}
+            }
+        }
+        out
+    }
+
+    fn collect_tiles(&self, n: NodeId, out: &mut Vec<NodeId>) {
+        match self.node(n) {
+            Node::Split { children, .. } => children.iter().for_each(|c| self.collect_tiles(*c, out)),
+            _ => out.push(n),
+        }
+    }
+
+    /// Super+S: a window becomes a stack of one; a stack is split back into tiles
+    /// along its longer side.
+    pub fn toggle_stack(&mut self, id: WindowId, area: Rect, gaps: Gaps) {
+        let Some(node) = self.leaf_of(id) else { return };
+        let rect = self
+            .arrange(area, gaps)
+            .into_iter()
+            .find(|(w, _)| *w == id)
+            .map(|(_, r)| r);
+        match self.node(node).clone() {
+            Node::Leaf { window } => {
+                self.slot_mut(node).node = Node::Stack {
+                    windows: vec![window],
+                    active: 0,
+                };
+            }
+            Node::Stack { windows, .. } if windows.len() == 1 => {
+                self.slot_mut(node).node = Node::Leaf { window: windows[0] };
+            }
+            Node::Stack { windows, .. } => {
+                let axis = match rect {
+                    Some(r) if r.w <= r.h => Axis::Column,
+                    _ => Axis::Row,
+                };
+                let n = windows.len();
+                let leaves: Vec<NodeId> = windows.iter().map(|w| self.new_leaf(*w)).collect();
+                self.slot_mut(node).node = Node::Split {
+                    axis,
+                    children: leaves.clone(),
+                    weights: vec![1.0 / n as f64; n],
+                };
+                for l in leaves {
+                    self.slot_mut(l).parent = Some(node);
+                }
+                self.merge_into_parent(node);
+            }
+            Node::Split { .. } => {}
+        }
+    }
+
+    /// Makes `id` the visible tab of its stack.
+    pub fn set_active(&mut self, id: WindowId) {
+        if let Some(node) = self.leaf_of(id)
+            && let Node::Stack { windows, active } = &mut self.slot_mut(node).node
+            && let Some(i) = windows.iter().position(|w| *w == id)
+        {
+            *active = i;
+        }
+    }
+
+    /// The neighbouring tab of `id` in its stack, if any.
+    pub fn stack_step(&self, id: WindowId, forward: bool) -> Option<WindowId> {
+        let node = self.leaf_of(id)?;
+        let Node::Stack { windows, .. } = self.node(node) else {
+            return None;
+        };
+        let i = windows.iter().position(|w| *w == id)?;
+        let j = if forward {
+            i.checked_add(1)?
+        } else {
+            i.checked_sub(1)?
+        };
+        windows.get(j).copied()
+    }
+
+    pub fn in_stack(&self, id: WindowId) -> bool {
+        self.leaf_of(id)
+            .is_some_and(|n| matches!(self.node(n), Node::Stack { .. }))
+    }
+
+    /// Takes `id` out of its multi-window stack and puts it beside the stack.
+    fn pop_out_of_stack(&mut self, stack: NodeId, id: WindowId, dir: Direction) {
+        if let Node::Stack { windows, active } = &mut self.slot_mut(stack).node {
+            let idx = windows.iter().position(|w| *w == id).unwrap_or(0);
+            windows.remove(idx);
+            if idx < *active || *active >= windows.len() {
+                *active = active.saturating_sub(1);
+            }
+        }
+        let leaf = self.new_leaf(id);
+        match self.index_in_parent(stack) {
+            Some((p, idx)) if self.split_axis(p) == Some(dir.axis()) => {
+                self.insert_child(p, if dir.forward() { idx + 1 } else { idx }, leaf);
+            }
+            _ => {
+                self.wrap(stack, leaf, dir.axis(), !dir.forward());
+            }
+        }
+    }
+}
+
 /// Result of moving a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveOutcome {
@@ -472,6 +656,12 @@ impl Tree {
         fn go(t: &Tree, n: NodeId, out: &mut String) {
             match t.node(n) {
                 Node::Leaf { window } => out.push_str(&window.0.to_string()),
+                Node::Stack { windows, .. } => {
+                    out.push_str("S[");
+                    let ids: Vec<String> = windows.iter().map(|w| w.0.to_string()).collect();
+                    out.push_str(&ids.join(","));
+                    out.push(']');
+                }
                 Node::Split { axis, children, .. } => {
                     out.push_str(if *axis == Axis::Row { "Row[" } else { "Col[" });
                     for (i, c) in children.iter().enumerate() {
@@ -494,21 +684,21 @@ impl Tree {
     fn split_axis(&self, n: NodeId) -> Option<Axis> {
         match self.node(n) {
             Node::Split { axis, .. } => Some(*axis),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
     fn child_at(&self, split: NodeId, i: usize) -> Option<NodeId> {
         match self.node(split) {
             Node::Split { children, .. } => children.get(i).copied(),
-            Node::Leaf { .. } => None,
+            Node::Leaf { .. } | Node::Stack { .. } => None,
         }
     }
 
     fn child_count(&self, split: NodeId) -> usize {
         match self.node(split) {
             Node::Split { children, .. } => children.len(),
-            Node::Leaf { .. } => 0,
+            Node::Leaf { .. } | Node::Stack { .. } => 0,
         }
     }
 
@@ -519,6 +709,26 @@ impl Tree {
         let Some(leaf) = self.leaf_of(id) else {
             return MoveOutcome::AtEdge;
         };
+        if let Node::Stack { windows, .. } = self.node(leaf).clone()
+            && windows.len() > 1
+        {
+            // Left/Right reorders tabs; past the last tab, or Up/Down, leaves the stack.
+            if dir.axis() == Axis::Row
+                && let Some(other) = self.stack_step(id, dir.forward())
+            {
+                if let Node::Stack { windows, active } = &mut self.slot_mut(leaf).node {
+                    let (i, j) = (
+                        windows.iter().position(|w| *w == id).unwrap_or(0),
+                        windows.iter().position(|w| *w == other).unwrap_or(0),
+                    );
+                    windows.swap(i, j);
+                    *active = j;
+                }
+                return MoveOutcome::Moved;
+            }
+            self.pop_out_of_stack(leaf, id, dir);
+            return MoveOutcome::Moved;
+        }
         let axis = dir.axis();
 
         // 1. Nearest ancestor split along `axis` where our branch has a neighbour.
@@ -546,6 +756,18 @@ impl Tree {
                 };
                 match self.split_axis(neighbour) {
                     // 2a. Neighbour is a tile: swap places (weights stay put).
+                    None if matches!(self.node(neighbour), Node::Stack { .. })
+                        && matches!(self.node(leaf), Node::Leaf { .. }) =>
+                    {
+                        // Moving a window onto a stack adds it as the active tab.
+                        let survivor = self.detach_deferred(leaf);
+                        self.release(leaf);
+                        if let Node::Stack { windows, active } = &mut self.slot_mut(neighbour).node {
+                            windows.push(id);
+                            *active = windows.len() - 1;
+                        }
+                        self.settle(survivor);
+                    }
                     None => {
                         if let Node::Split { children, .. } = &mut self.slot_mut(g).node {
                             let i = children.iter().position(|x| *x == leaf).unwrap_or(0);

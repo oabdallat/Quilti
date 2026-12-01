@@ -192,6 +192,7 @@ impl Quilti {
                         Layer::Floating => "floating",
                         Layer::Maximized => "maximized",
                         Layer::Fullscreen => "fullscreen",
+                        Layer::Hidden => "hidden",
                     },
                 })
                 .collect(),
