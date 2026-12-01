@@ -36,10 +36,13 @@ pub const TEXT_UNFOCUSED: [u8; 3] = [0x9a, 0x9a, 0xa0];
 pub const HINT_WIDTH: i32 = 3;
 pub const FONT_PX: f32 = 14.0;
 
+/// A solid buffer with the size and colour it was last drawn with.
+type CachedSolid = (SolidColorBuffer, (i32, i32), [f32; 4]);
+
 /// Buffers for decorations, kept between frames so their ids stay stable and
 /// damage tracking only redraws what changed.
 pub struct DecorCache {
-    solids: HashMap<(u64, u32), (SolidColorBuffer, (i32, i32), [f32; 4])>,
+    solids: HashMap<(u64, u32), CachedSolid>,
     texts: HashMap<(String, i32, i32, [u8; 3]), MemoryRenderBuffer>,
     text: TextRenderer,
     used: Vec<(u64, u32)>,
