@@ -28,6 +28,8 @@ pub struct Shell {
     pub windows: Vec<Window>,
     /// Decisions and requests for windows that are not mapped yet.
     pub unmapped: HashMap<WindowId, Unmapped>,
+    /// Windows using server-side decorations (we draw their title bar).
+    pub ssd: std::collections::HashSet<WindowId>,
     next_id: u64,
 }
 
@@ -47,6 +49,7 @@ impl Default for Shell {
             float_rules: FloatRules::default(),
             windows: Vec::new(),
             unmapped: HashMap::new(),
+            ssd: Default::default(),
             next_id: 1,
         }
     }
@@ -132,9 +135,10 @@ impl Quilti {
             let mut predicted = self.ws_ref().clone();
             Self::join(&mut predicted, id, state);
             if let Some(p) = predicted.placements().into_iter().find(|p| p.id == id) {
+                let content = self.content_rect(id, p.rect, p.layer, predicted.in_stack(id));
                 configure(
                     t,
-                    p.rect,
+                    content,
                     p.layer,
                     true,
                     p.layer == Layer::Floating && state.float,
@@ -280,12 +284,13 @@ impl Quilti {
             };
             // Dialogs and other always-floating windows keep the size they chose.
             let self_sized = p.layer == Layer::Floating && self.ws_ref().is_always_float(p.id);
-            configure(toplevel, p.rect, p.layer, p.focused, self_sized);
+            let content = self.content_rect(p.id, p.rect, p.layer, self.ws_ref().in_stack(p.id));
+            configure(toplevel, content, p.layer, p.focused, self_sized);
             if p.layer != Layer::Hidden {
                 let geo = window.geometry();
                 self.space.map_element(
                     window.clone(),
-                    (p.rect.x - geo.loc.x, p.rect.y - geo.loc.y),
+                    (content.x - geo.loc.x, content.y - geo.loc.y),
                     false,
                 );
             }
@@ -309,6 +314,28 @@ impl Quilti {
         };
         if keyboard.current_focus() != target {
             keyboard.set_focus(self, target, smithay::utils::SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Whether we draw a title bar for this window: it asked for server-side
+    /// decorations, isn't a tab of a stack, and isn't fullscreen.
+    pub fn has_title_bar(&self, id: WindowId, layer: Layer) -> bool {
+        self.shell.ssd.contains(&id)
+            && matches!(layer, Layer::Tiled | Layer::Floating | Layer::Maximized)
+            && !self.ws_ref().in_stack(id)
+    }
+
+    /// The part of a placement the client draws in (below our title bar).
+    fn content_rect(&self, id: WindowId, rect: Rect, layer: Layer, stacked: bool) -> Rect {
+        let bar = quilti_layout::TAB_BAR_HEIGHT;
+        if self.shell.ssd.contains(&id)
+            && matches!(layer, Layer::Tiled | Layer::Floating | Layer::Maximized)
+            && !stacked
+            && rect.h > bar
+        {
+            Rect::new(rect.x, rect.y + bar, rect.w, rect.h - bar)
+        } else {
+            rect
         }
     }
 

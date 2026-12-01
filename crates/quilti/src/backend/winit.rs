@@ -18,6 +18,7 @@ pub struct Winit {
     backend: WinitGraphicsBackend<GlesRenderer>,
     output: Output,
     damage_tracker: OutputDamageTracker,
+    decor: render::DecorCache,
 }
 
 pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
@@ -51,6 +52,7 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
         backend,
         output,
         damage_tracker,
+        decor: render::DecorCache::new(),
     })));
 
     state
@@ -99,6 +101,7 @@ impl Winit {
             let (renderer, mut fb) = self.backend.bind().map_err(|e| anyhow::anyhow!("bind: {e:?}"))?;
             render::render_output(
                 state,
+                &mut self.decor,
                 &self.output,
                 renderer,
                 &mut fb,
@@ -118,6 +121,7 @@ impl Winit {
         // Render a full frame (age 0) so the readback is complete.
         render::render_output(
             state,
+            &mut self.decor,
             &self.output,
             renderer,
             &mut fb,

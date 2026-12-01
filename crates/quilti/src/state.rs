@@ -63,6 +63,11 @@ pub struct Quilti {
     pub bindings: Vec<(crate::bindings::Binding, crate::input::Action)>,
     /// Resize/swap keyboard mode.
     pub mode: crate::input::KeyMode,
+    /// Where a dragged tile would land, drawn as a translucent preview.
+    pub drop_preview: Option<quilti_layout::Rect>,
+    /// Draw the accent border around the focused window.
+    pub active_hint: bool,
+    pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
 }
 
 impl Quilti {
@@ -80,6 +85,8 @@ impl Quilti {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let xdg_decoration_state =
+            smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -109,6 +116,9 @@ impl Quilti {
             shell: Default::default(),
             bindings: crate::input::default_bindings(false),
             mode: Default::default(),
+            drop_preview: None,
+            active_hint: true,
+            _xdg_decoration_state: xdg_decoration_state,
         })
     }
 

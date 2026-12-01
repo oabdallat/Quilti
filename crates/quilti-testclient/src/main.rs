@@ -41,6 +41,7 @@ struct Args {
     show_after: Option<Duration>,
     fullscreen: bool,
     maximized: bool,
+    ssd: bool,
 }
 
 fn parse_args() -> Args {
@@ -56,6 +57,7 @@ fn parse_args() -> Args {
         show_after: None,
         fullscreen: false,
         maximized: false,
+        ssd: false,
     };
     let mut it = std::env::args().skip(1);
     let size = |s: Option<String>| -> Option<(u32, u32)> {
@@ -77,6 +79,7 @@ fn parse_args() -> Args {
             "--max" => a.max = size(it.next()),
             "--no-buffer" => a.no_buffer = true,
             "--fullscreen" => a.fullscreen = true,
+            "--ssd" => a.ssd = true,
             "--maximized" => a.maximized = true,
             "--exit-after-ms" => {
                 a.exit_after = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis)
@@ -110,11 +113,13 @@ fn main() {
     let xdg = XdgShell::bind(&globals, &qh).expect("xdg_wm_base");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
 
-    let window = xdg.create_window(
-        compositor.create_surface(&qh),
-        WindowDecorations::RequestServer,
-        &qh,
-    );
+    // Client-side by default so tests see exact tile rects; --ssd asks for title bars.
+    let decorations = if args.ssd {
+        WindowDecorations::RequestServer
+    } else {
+        WindowDecorations::ClientOnly
+    };
+    let window = xdg.create_window(compositor.create_surface(&qh), decorations, &qh);
     window.set_title(args.title.clone());
     window.set_app_id(args.app_id.clone());
     window.set_min_size(args.min);

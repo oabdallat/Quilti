@@ -608,6 +608,11 @@ impl Workspace {
         self.focus(dragged);
     }
 
+    /// Whether `id` is a tab of a stack.
+    pub fn in_stack(&self, id: WindowId) -> bool {
+        self.tree.in_stack(id)
+    }
+
     /// Tab bars of the stacks on this workspace.
     pub fn stacks(&self) -> Vec<StackInfo> {
         self.tree

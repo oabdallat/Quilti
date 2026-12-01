@@ -3,6 +3,7 @@
 //! the few events that need compositor policy.
 
 mod compositor;
+mod decoration;
 mod xdg_shell;
 
 use smithay::{
