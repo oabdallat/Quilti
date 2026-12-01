@@ -231,6 +231,36 @@ impl Workspace {
         }
     }
 
+    /// Moves the focused window: tiles move through the tree, floating windows
+    /// shift by 32 px within the work area.
+    pub fn move_dir(&mut self, dir: Direction) -> crate::MoveOutcome {
+        let Some(id) = self.focused() else {
+            return crate::MoveOutcome::AtEdge;
+        };
+        if self.tree.contains(id) {
+            return self.tree.move_window(id, dir);
+        }
+        let area = self.area;
+        let Some(f) = self.floating.iter_mut().find(|f| f.id == id) else {
+            return crate::MoveOutcome::AtEdge;
+        };
+        const STEP: i32 = 32;
+        let (dx, dy) = match dir {
+            Direction::Left => (-STEP, 0),
+            Direction::Right => (STEP, 0),
+            Direction::Up => (0, -STEP),
+            Direction::Down => (0, STEP),
+        };
+        let before = f.rect;
+        f.rect.x = (f.rect.x + dx).clamp(area.x, (area.right() - f.rect.w).max(area.x));
+        f.rect.y = (f.rect.y + dy).clamp(area.y, (area.bottom() - f.rect.h).max(area.y));
+        if f.rect == before {
+            crate::MoveOutcome::AtEdge
+        } else {
+            crate::MoveOutcome::Moved
+        }
+    }
+
     /// Float the focused tiled window, or tile the focused floating one.
     pub fn toggle_float(&mut self) {
         let Some(id) = self.focused() else { return };
@@ -666,5 +696,21 @@ mod tests {
                 prop_assert_eq!(ws.placements().len(), ws.windows().len());
             }
         }
+    }
+
+    #[test]
+    fn move_dir_moves_tiles_and_floats() {
+        let mut ws = three();
+        ws.focus(w(1));
+        assert_eq!(ws.move_dir(Direction::Right), crate::MoveOutcome::Moved);
+        assert_eq!(ws.tree.describe(), "Col[2,1,3]");
+        ws.add_window(w(4), true, Some((100, 100)));
+        let r = place(&ws, 4).rect;
+        ws.move_dir(Direction::Left);
+        assert_eq!(place(&ws, 4).rect, Rect { x: r.x - 32, ..r });
+        for _ in 0..100 {
+            ws.move_dir(Direction::Up);
+        }
+        assert_eq!(place(&ws, 4).rect.y, 0, "clamped to the area");
     }
 }

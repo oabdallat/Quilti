@@ -398,6 +398,147 @@ impl Tree {
     }
 }
 
+/// Result of moving a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    Moved,
+    /// Nothing in that direction (later: hand over to the next output).
+    AtEdge,
+}
+
+impl Tree {
+    /// Text form of the tree, e.g. `Row[1,Col[2,3]]`. For tests and debugging.
+    pub fn describe(&self) -> String {
+        fn go(t: &Tree, n: NodeId, out: &mut String) {
+            match t.node(n) {
+                Node::Leaf { window } => out.push_str(&window.0.to_string()),
+                Node::Split { axis, children, .. } => {
+                    out.push_str(if *axis == Axis::Row { "Row[" } else { "Col[" });
+                    for (i, c) in children.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        go(t, *c, out);
+                    }
+                    out.push(']');
+                }
+            }
+        }
+        let mut out = String::new();
+        if let Some(root) = self.root {
+            go(self, root, &mut out);
+        }
+        out
+    }
+
+    fn split_axis(&self, n: NodeId) -> Option<Axis> {
+        match self.node(n) {
+            Node::Split { axis, .. } => Some(*axis),
+            Node::Leaf { .. } => None,
+        }
+    }
+
+    fn child_at(&self, split: NodeId, i: usize) -> Option<NodeId> {
+        match self.node(split) {
+            Node::Split { children, .. } => children.get(i).copied(),
+            Node::Leaf { .. } => None,
+        }
+    }
+
+    fn child_count(&self, split: NodeId) -> usize {
+        match self.node(split) {
+            Node::Split { children, .. } => children.len(),
+            Node::Leaf { .. } => 0,
+        }
+    }
+
+    /// Moves a window one step in `dir`, the COSMIC way:
+    /// swap with a neighbouring tile, enter a neighbouring split, step out into
+    /// an ancestor split, or wrap the whole layout. See the phase 2 plan.
+    pub fn move_window(&mut self, id: WindowId, dir: Direction) -> MoveOutcome {
+        let Some(leaf) = self.leaf_of(id) else {
+            return MoveOutcome::AtEdge;
+        };
+        let axis = dir.axis();
+
+        // 1. Nearest ancestor split along `axis` where our branch has a neighbour.
+        let mut child = leaf;
+        let mut found = None;
+        while let Some((g, idx)) = self.index_in_parent(child) {
+            if self.split_axis(g) == Some(axis) {
+                let next = if dir.forward() {
+                    idx.checked_add(1)
+                } else {
+                    idx.checked_sub(1)
+                };
+                if let Some(next) = next.filter(|n| *n < self.child_count(g)) {
+                    found = Some((g, child, idx, next));
+                    break;
+                }
+            }
+            child = g;
+        }
+
+        match found {
+            Some((g, c, _, next)) if c == leaf => {
+                let Some(neighbour) = self.child_at(g, next) else {
+                    return MoveOutcome::AtEdge;
+                };
+                match self.split_axis(neighbour) {
+                    // 2a. Neighbour is a tile: swap places (weights stay put).
+                    None => {
+                        if let Node::Split { children, .. } = &mut self.slot_mut(g).node {
+                            let i = children.iter().position(|x| *x == leaf).unwrap_or(0);
+                            children.swap(i, next);
+                        }
+                    }
+                    // 2b. Neighbour is a split: move inside it.
+                    Some(n_axis) => {
+                        self.detach(leaf);
+                        // `neighbour` survives the detach: only our parent can collapse.
+                        let len = self.child_count(neighbour);
+                        let at = if n_axis == axis {
+                            if dir.forward() { 0 } else { len }
+                        } else {
+                            len / 2
+                        };
+                        self.insert_child(neighbour, at, leaf);
+                    }
+                }
+                MoveOutcome::Moved
+            }
+            // 3. Step out of our split into the ancestor, next to our branch.
+            Some((g, c, idx, _)) => {
+                self.detach(leaf);
+                // Detaching may collapse `c` into its last child, which keeps index `idx` in `g`.
+                let _ = c;
+                let at = if dir.forward() { idx + 1 } else { idx };
+                self.insert_child(g, at, leaf);
+                MoveOutcome::Moved
+            }
+            None => {
+                // 4. At the edge everywhere: wrap the rest of the layout if the
+                // root runs the other way, so the window becomes a full-length bar.
+                let Some(root) = self.root else {
+                    return MoveOutcome::AtEdge;
+                };
+                match self.split_axis(root) {
+                    Some(a) if a != axis => {
+                        self.detach(leaf);
+                        let Some(rest) = self.root else {
+                            self.root = Some(leaf);
+                            return MoveOutcome::AtEdge;
+                        };
+                        self.wrap(rest, leaf, axis, !dir.forward());
+                        MoveOutcome::Moved
+                    }
+                    _ => MoveOutcome::AtEdge,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +706,100 @@ mod tests {
                     _ => {}
                 }
                 assert_tiling_sane(&t, AREA);
+            }
+        }
+    }
+
+    fn build(spec: &[(u64, Option<(u64, Direction)>)]) -> Tree {
+        let mut t = Tree::new();
+        for (id, beside) in spec {
+            match beside {
+                None => t.insert(w(*id), None, AREA, G),
+                Some((target, dir)) => t.insert_beside(w(*id), w(*target), *dir),
+            }
+        }
+        t.check().unwrap();
+        t
+    }
+    use Direction::*;
+
+    #[test]
+    fn describe_shows_structure() {
+        let t = build(&[(1, None), (2, Some((1, Right))), (3, Some((2, Down)))]);
+        assert_eq!(t.describe(), "Row[1,Col[2,3]]");
+    }
+
+    #[test]
+    fn move_right_swaps_in_row() {
+        let mut t = build(&[(1, None), (2, Some((1, Right)))]);
+        assert_eq!(t.move_window(w(1), Right), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Row[2,1]");
+    }
+
+    #[test]
+    fn move_left_at_edge_is_noop() {
+        let mut t = build(&[(1, None), (2, Some((1, Right)))]);
+        assert_eq!(t.move_window(w(1), Left), MoveOutcome::AtEdge);
+        assert_eq!(t.describe(), "Row[1,2]");
+        let mut single = build(&[(1, None)]);
+        assert_eq!(single.move_window(w(1), Up), MoveOutcome::AtEdge);
+    }
+
+    #[test]
+    fn move_right_into_neighbouring_column() {
+        let mut t = build(&[(1, None), (2, Some((1, Right))), (3, Some((2, Down)))]);
+        assert_eq!(t.move_window(w(1), Right), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Col[2,1,3]");
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn move_right_from_column_into_parent_row() {
+        let mut t = build(&[(1, None), (3, Some((1, Right))), (2, Some((1, Down)))]);
+        assert_eq!(t.describe(), "Row[Col[1,2],3]");
+        assert_eq!(t.move_window(w(2), Right), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Row[1,2,3]");
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn move_right_wraps_column_root() {
+        let mut t = build(&[(1, None), (2, Some((1, Down)))]);
+        assert_eq!(t.move_window(w(2), Right), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Row[1,2]");
+    }
+
+    #[test]
+    fn move_up_out_of_row_makes_top_bar() {
+        let mut t = build(&[(1, None), (3, Some((1, Right))), (2, Some((1, Down)))]);
+        assert_eq!(t.move_window(w(1), Up), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Col[1,Row[2,3]]");
+    }
+
+    #[test]
+    fn move_down_in_column_swaps() {
+        let mut t = build(&[(1, None), (2, Some((1, Down)))]);
+        assert_eq!(t.move_window(w(1), Down), MoveOutcome::Moved);
+        assert_eq!(t.describe(), "Col[2,1]");
+    }
+
+    proptest! {
+        #[test]
+        fn random_moves_keep_invariants(
+            n in 1u64..10,
+            moves in prop::collection::vec((0usize..16, 0u8..4), 0..40),
+        ) {
+            let mut t = Tree::new();
+            for i in 1..=n {
+                let target = t.windows().last().copied();
+                t.insert(w(i), target, AREA, G);
+            }
+            for (pick, d) in moves {
+                let ws = t.windows();
+                let dir = [Left, Right, Up, Down][d as usize];
+                t.move_window(ws[pick % ws.len()], dir);
+                assert_tiling_sane(&t, AREA);
+                prop_assert_eq!(t.windows().len(), n as usize);
             }
         }
     }

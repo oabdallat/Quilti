@@ -11,5 +11,5 @@ pub mod workspace;
 
 pub use geometry::{Axis, Direction, Gaps, Rect};
 pub use rules::{FloatRules, WindowInfo, should_float};
-pub use tree::{Tree, WindowId};
+pub use tree::{MoveOutcome, Tree, WindowId};
 pub use workspace::{Layer, Placement, Workspace};
