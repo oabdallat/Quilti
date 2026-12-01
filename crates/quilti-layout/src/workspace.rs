@@ -455,6 +455,51 @@ impl Workspace {
         out
     }
 
+    /// Grows the focused tile's edge in `dir` by `px` (negative shrinks).
+    pub fn resize_focused(&mut self, dir: Direction, px: i32) -> bool {
+        let Some(id) = self.focused() else { return false };
+        self.tree.resize(id, dir, px, self.area, self.gaps)
+    }
+
+    pub fn boundary_at(&self, point: (i32, i32)) -> Option<crate::Boundary> {
+        self.tree.boundary_at(point, self.area, self.gaps)
+    }
+
+    pub fn drag_boundary(&mut self, b: crate::Boundary, point: (i32, i32)) {
+        self.tree.drag_boundary(b, point, self.area, self.gaps);
+    }
+
+    /// Exchanges two windows' places. A tiled and a floating window also trade
+    /// kinds: the floating one takes the tile, the tiled one floats where it was.
+    pub fn swap(&mut self, a: WindowId, b: WindowId) {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return;
+        }
+        match (self.tree.contains(a), self.tree.contains(b)) {
+            (true, true) => self.tree.swap_windows(a, b),
+            (false, false) => {
+                let ra = self.floating.iter().position(|f| f.id == a);
+                let rb = self.floating.iter().position(|f| f.id == b);
+                if let (Some(i), Some(j)) = (ra, rb) {
+                    let (x, y) = (self.floating[i].rect, self.floating[j].rect);
+                    self.floating[i].rect = y;
+                    self.floating[j].rect = x;
+                }
+            }
+            (tiled_a, _) => {
+                let (tiled, floating) = if tiled_a { (a, b) } else { (b, a) };
+                let Some(pos) = self.floating.iter().position(|f| f.id == floating) else {
+                    return;
+                };
+                let rect = self.floating[pos].rect;
+                // Put the floating window in the tile, then float the tiled one.
+                self.floating[pos] = Floating { id: tiled, rect };
+                self.tree.rename(tiled, floating);
+                self.always_float.remove(&floating);
+            }
+        }
+    }
+
     /// Tab bars of the stacks on this workspace.
     pub fn stacks(&self) -> Vec<StackInfo> {
         self.tree
@@ -923,5 +968,31 @@ mod tests {
         assert_eq!(ws.describe(), "Row[1,Col[2,Row[3,4]]]");
         assert!(ws.stacks().is_empty());
         ws.check().unwrap();
+    }
+
+    #[test]
+    fn swap_tiled_and_floating_trade_places() {
+        let mut ws = ws();
+        ws.add_window(w(1), false, None);
+        ws.add_window(w(2), false, None);
+        ws.add_window(w(3), true, Some((300, 200)));
+        let float_rect = place(&ws, 3).rect;
+        ws.swap(w(3), w(1));
+        assert_eq!(place(&ws, 3).layer, Layer::Tiled);
+        assert_eq!(place(&ws, 3).rect, Rect::new(0, 0, 636, 720));
+        assert_eq!(place(&ws, 1).layer, Layer::Floating);
+        assert_eq!(place(&ws, 1).rect, float_rect);
+        ws.swap(w(2), w(3));
+        assert_eq!(ws.describe(), "Row[2,3]");
+        ws.check().unwrap();
+    }
+
+    #[test]
+    fn resize_focused_grows_tile() {
+        let mut ws = ws();
+        ws.add_window(w(1), false, None);
+        ws.add_window(w(2), false, None);
+        assert!(ws.resize_focused(Direction::Left, 32));
+        assert_eq!(place(&ws, 2).rect, Rect::new(612, 0, 668, 720));
     }
 }
