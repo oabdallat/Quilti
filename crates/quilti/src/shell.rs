@@ -349,6 +349,7 @@ impl Quilti {
             self.space.raise_element(&window, false);
         }
         self.sync_keyboard_focus();
+        self.queue_redraw();
     }
 
     /// Whether `id` is a tab of a stack, on whichever output it lives.

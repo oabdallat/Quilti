@@ -102,7 +102,9 @@ fn run(
 
     let signal = event_loop.get_signal();
     ctrlc_stop(&event_loop, signal)?;
-    let result = event_loop.run(None, &mut state, |_| {});
+    // After every batch of events: send what we queued for clients. Rendering
+    // is on demand now, so it can't be relied on to flush.
+    let result = event_loop.run(None, &mut state, |state| state.flush());
     let _ = std::fs::remove_file(&ipc_path);
     result?;
     tracing::info!("bye");

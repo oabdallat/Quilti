@@ -239,6 +239,8 @@ impl Quilti {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         let seat = self.seat.clone();
         self.protocols.idle_notifier.notify_activity(&seat);
+        // The cursor moves, a drag preview changes, …
+        self.queue_redraw();
         match event {
             InputEvent::Keyboard { event } => {
                 let pressed = event.state() == KeyState::Pressed;
@@ -427,6 +429,7 @@ impl Quilti {
 
     /// Moves the pointer to an absolute position (real input and tests).
     pub fn pointer_move_to(&mut self, pos: Point<f64, Logical>, time: smithay::backend::input::InputTime) {
+        self.queue_redraw();
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };

@@ -99,6 +99,11 @@ pub struct Quilti {
     pub xwayland: crate::xwayland::Xwayland,
     /// Started as a login session (`--session`).
     pub session: bool,
+    /// Render passes so far (all outputs).
+    pub frames: u64,
+    /// Bumped whenever something on screen may have changed; backends render
+    /// only when their last rendered generation is behind.
+    pub redraw_gen: u64,
 }
 
 impl Quilti {
@@ -173,6 +178,8 @@ impl Quilti {
             output_globals: Default::default(),
             xwayland,
             session: false,
+            frames: 0,
+            redraw_gen: 1,
         })
     }
 
@@ -217,6 +224,17 @@ impl Quilti {
             .map_err(|e| anyhow::anyhow!("inserting display source: {e}"))?;
 
         Ok(name)
+    }
+
+    /// Something may have changed on screen: render again (soon, once).
+    pub fn queue_redraw(&mut self) {
+        self.redraw_gen = self.redraw_gen.wrapping_add(1);
+        match &mut self.backend {
+            Some(crate::backend::Backend::Winit(w)) => w.request_redraw(),
+            #[cfg(feature = "udev")]
+            Some(crate::backend::Backend::Udev(_)) => self.udev_kick(),
+            _ => {}
+        }
     }
 
     /// The output with keyboard focus (where new windows open), else the first.

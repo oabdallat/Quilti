@@ -24,6 +24,8 @@ pub struct Headless {
     output: Output,
     damage_tracker: OutputDamageTracker,
     decor: render::DecorCache,
+    /// The redraw generation last rendered (see `Quilti::queue_redraw`).
+    rendered_gen: u64,
 }
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -44,6 +46,7 @@ pub fn init(state: &mut Quilti, size: (i32, i32)) -> anyhow::Result<()> {
         output,
         damage_tracker,
         decor: render::DecorCache::new(),
+        rendered_gen: 0,
     })));
 
     state
@@ -102,9 +105,16 @@ impl Quilti {
         let Some(Backend::Headless(mut h)) = self.backend.take() else {
             return;
         };
+        if h.rendered_gen == self.redraw_gen {
+            // Nothing changed since the last frame.
+            self.backend = Some(Backend::Headless(h));
+            return;
+        }
+        h.rendered_gen = self.redraw_gen;
         if let Err(err) = h.render(self) {
             tracing::warn!(?err, "headless render failed");
         }
+        self.frames += 1;
         self.backend = Some(Backend::Headless(h));
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in outputs {

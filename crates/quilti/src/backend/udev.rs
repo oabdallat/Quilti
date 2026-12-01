@@ -72,6 +72,10 @@ struct Surface {
     drm: Drm,
     /// A frame is queued and its VBlank hasn't arrived yet.
     pending: bool,
+    /// The redraw generation this monitor last showed.
+    rendered_gen: u64,
+    /// A render is already queued as an idle callback.
+    scheduled: bool,
 }
 
 pub struct Udev {
@@ -310,6 +314,8 @@ impl Quilti {
                 output: output.clone(),
                 drm,
                 pending: false,
+                rendered_gen: 0,
+                scheduled: false,
             },
         );
         // Global, configured scale/position (or right of the others), workspaces.
@@ -336,15 +342,20 @@ impl Quilti {
         self.udev_render(crtc);
     }
 
-    /// Renders one monitor if it has no frame in flight. With nothing new to
-    /// show, tries again a frame later so client frame callbacks keep flowing.
+    /// Renders one monitor if something changed since it last rendered and it
+    /// has no frame in flight (then its VBlank renders it).
     fn udev_render(&mut self, crtc: crtc::Handle) {
         let Some(Backend::Udev(mut u)) = self.backend.take() else {
             return;
         };
         let mut retry = None;
+        let generation = self.redraw_gen;
+        if let Some(s) = u.surfaces.get_mut(&crtc) {
+            s.scheduled = false;
+        }
         if let Some(surface) = u.surfaces.get_mut(&crtc)
             && !surface.pending
+            && surface.rendered_gen != generation
             && u.session.is_active()
         {
             let output = surface.output.clone();
@@ -372,6 +383,7 @@ impl Quilti {
                 Ok(result) if !result.is_empty => match surface.drm.queue_frame(()) {
                     Ok(()) => {
                         surface.pending = true;
+                        surface.rendered_gen = generation;
                         retry = retry_delay(FrameOutcome::Queued);
                     }
                     Err(err) => {
@@ -380,14 +392,15 @@ impl Quilti {
                     }
                 },
                 Ok(_) => {
-                    let refresh_mhz = output.current_mode().map(|m| m.refresh).unwrap_or(60_000);
-                    retry = retry_delay(FrameOutcome::Empty { refresh_mhz });
+                    surface.rendered_gen = generation;
+                    retry = retry_delay(FrameOutcome::Empty);
                 }
                 Err(err) => {
                     tracing::warn!(?err, "render failed");
                     retry = retry_delay(FrameOutcome::RenderFailed);
                 }
             }
+            self.frames += 1;
             render::send_frames(self, &output);
         }
         self.backend = Some(Backend::Udev(u));
@@ -431,9 +444,34 @@ impl Quilti {
                 }
                 for s in u.surfaces.values_mut() {
                     s.pending = false;
+                    // The screen content is gone: draw everything again.
+                    s.rendered_gen = 0;
                 }
                 self.loop_handle.insert_idle(|state| state.udev_render_all());
             }
+        }
+    }
+
+    /// Something changed: render each idle monitor once, soon. Monitors with
+    /// a flip in flight render on their VBlank instead.
+    pub fn udev_kick(&mut self) {
+        let Some(Backend::Udev(u)) = self.backend.as_mut() else {
+            return;
+        };
+        if !u.session.is_active() {
+            return;
+        }
+        let idle: Vec<crtc::Handle> = u
+            .surfaces
+            .iter_mut()
+            .filter(|(_, s)| !s.pending && !s.scheduled)
+            .map(|(crtc, s)| {
+                s.scheduled = true;
+                *crtc
+            })
+            .collect();
+        for crtc in idle {
+            self.loop_handle.insert_idle(move |state| state.udev_render(crtc));
         }
     }
 
@@ -460,25 +498,20 @@ impl Quilti {
 /// How a render attempt for one output ended.
 #[derive(Debug, Clone, Copy)]
 enum FrameOutcome {
-    /// A page flip is queued; its VBlank schedules the next frame.
+    /// A page flip is queued; its VBlank renders the next frame if needed.
     Queued,
     QueueFailed,
-    /// Nothing changed; poll again after one refresh (`refresh_mhz` = mHz).
-    Empty {
-        refresh_mhz: i32,
-    },
+    /// Nothing visible changed; the next change schedules a render.
+    Empty,
     RenderFailed,
 }
 
-/// When to try rendering again. Every outcome without a pending page flip must
-/// schedule a retry, or that output never updates again.
+/// When to try rendering again. Failures retry soon, or that output would
+/// never update again; success waits for VBlank or the next change.
 fn retry_delay(outcome: FrameOutcome) -> Option<Duration> {
     match outcome {
-        FrameOutcome::Queued => None,
+        FrameOutcome::Queued | FrameOutcome::Empty => None,
         FrameOutcome::QueueFailed | FrameOutcome::RenderFailed => Some(Duration::from_millis(16)),
-        FrameOutcome::Empty { refresh_mhz } => Some(Duration::from_micros(
-            1_000_000_000 / refresh_mhz.max(1000) as u64,
-        )),
     }
 }
 
@@ -594,13 +627,7 @@ mod tests {
             Some(Duration::from_millis(16))
         );
         assert_eq!(retry_delay(FrameOutcome::Queued), None);
-        assert_eq!(
-            retry_delay(FrameOutcome::Empty { refresh_mhz: 60_000 }),
-            Some(Duration::from_micros(16_666))
-        );
-        assert_eq!(
-            retry_delay(FrameOutcome::Empty { refresh_mhz: 0 }),
-            Some(Duration::from_secs(1))
-        );
+        // Nothing changed on screen: wait for the next change, don't poll.
+        assert_eq!(retry_delay(FrameOutcome::Empty), None);
     }
 }

@@ -103,6 +103,8 @@ pub struct TreeInfo {
     pub outputs: Vec<OutputInfo>,
     /// XWayland's X display (`:N`) once it is ready.
     pub xdisplay: Option<String>,
+    /// Render passes so far (all outputs): lets tests see idle behaviour.
+    pub frames: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,7 +214,18 @@ impl Quilti {
 
     pub fn handle_ipc_line(&mut self, line: &str) -> Reply {
         match parse_request(line) {
-            Ok(req) => self.handle_request(req),
+            Ok(req) => {
+                // Queries and screenshots change nothing on screen.
+                let changes = !matches!(
+                    req,
+                    Request::GetWindows | Request::GetTree | Request::Screenshot { .. }
+                );
+                let reply = self.handle_request(req);
+                if changes {
+                    self.queue_redraw();
+                }
+                reply
+            }
             Err(message) => Reply::Error { message },
         }
     }
@@ -324,6 +337,7 @@ impl Quilti {
             });
         TreeInfo {
             xdisplay: self.xwayland.display.map(|n| format!(":{n}")),
+            frames: self.frames,
             output: self.shell.screens.active_output().map(String::from),
             outputs: self
                 .shell

@@ -91,7 +91,7 @@ impl Quilti {
         if let Err(err) = w.render(self) {
             tracing::warn!(?err, "winit render failed");
         }
-        w.backend.window().request_redraw();
+        self.frames += 1;
         let output = w.output.clone();
         self.backend = Some(Backend::Winit(w));
         render::send_frames(self, &output);
@@ -100,6 +100,11 @@ impl Quilti {
 }
 
 impl Winit {
+    /// Asks the host for a redraw event (rendered on `WinitEvent::Redraw`).
+    pub fn request_redraw(&mut self) {
+        self.backend.window().request_redraw();
+    }
+
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         self.backend.renderer()
     }
