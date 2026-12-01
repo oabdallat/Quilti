@@ -67,6 +67,8 @@ pub struct Quilti {
     pub drop_preview: Option<quilti_layout::Rect>,
     /// Draw the accent border around the focused window.
     pub active_hint: bool,
+    /// Running nested in another desktop (main modifier is Alt).
+    pub nested: bool,
     pub _xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
 }
 
@@ -118,6 +120,7 @@ impl Quilti {
             mode: Default::default(),
             drop_preview: None,
             active_hint: true,
+            nested: false,
             _xdg_decoration_state: xdg_decoration_state,
         })
     }

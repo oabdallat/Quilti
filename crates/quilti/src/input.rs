@@ -7,7 +7,7 @@ use smithay::{
     },
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
+        pointer::{AxisFrame, ButtonEvent, Focus, MotionEvent, RelativeMotionEvent},
     },
     utils::{Logical, Point, SERIAL_COUNTER},
 };
@@ -18,6 +18,14 @@ use crate::{
     bindings::{Binding, Mods},
     state::Quilti,
 };
+
+/// Which part of our decorations was hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecorHit {
+    Title(quilti_layout::WindowId),
+    Close(quilti_layout::WindowId),
+    Tab(quilti_layout::WindowId),
+}
 
 /// Something the compositor does in response to a key binding or IPC request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,46 +260,10 @@ impl Quilti {
                     return;
                 };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                let Some(pointer) = self.seat.get_pointer() else {
-                    return;
-                };
-                let under = self.surface_under(pos);
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time(),
-                    },
-                );
-                pointer.frame(self);
+                self.pointer_move_to(pos, event.time());
             }
             InputEvent::PointerButton { event } => {
-                let Some(pointer) = self.seat.get_pointer() else {
-                    return;
-                };
-                let serial = SERIAL_COUNTER.next_serial();
-                if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
-                    // Click to focus.
-                    let window = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(w, _)| w.clone());
-                    if let Some(window) = window {
-                        self.focus_window(&window);
-                    }
-                }
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button: event.button_code(),
-                        state: event.state(),
-                        serial,
-                        time: event.time(),
-                    },
-                );
-                pointer.frame(self);
+                self.pointer_button(event.button_code(), event.state(), event.time());
             }
             InputEvent::PointerAxis { event } => {
                 let Some(pointer) = self.seat.get_pointer() else {
@@ -384,6 +356,155 @@ impl Quilti {
             _ => {}
         }
         self.apply_layout();
+    }
+
+    /// Moves the pointer to an absolute position (real input and tests).
+    pub fn pointer_move_to(&mut self, pos: Point<f64, Logical>, time: smithay::backend::input::InputTime) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let pos = self.clamp_to_outputs(pos);
+        let under = self.surface_under(pos);
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// A button press/release (real input and tests). Presses on our title bars,
+    /// tabs and gaps start drags; Super+left drag moves, Super+right resizes.
+    pub fn pointer_button(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        time: smithay::backend::input::InputTime,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            let pos = pointer.current_location();
+            let p = (pos.x.round() as i32, pos.y.round() as i32);
+            let main_mod = self.seat.get_keyboard().is_some_and(|k| {
+                let m = k.modifier_state();
+                if self.nested { m.alt } else { m.logo }
+            });
+            let grab = self.press_target(p, button, main_mod);
+            if let Some(kind) = grab {
+                pointer.set_grab(
+                    self,
+                    crate::grabs::QuiltiGrab::new(kind, button, pos),
+                    serial,
+                    Focus::Clear,
+                );
+            }
+        }
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// What a button press at `p` does: focus, close, or start a grab.
+    fn press_target(&mut self, p: (i32, i32), button: u32, main_mod: bool) -> Option<crate::grabs::GrabKind> {
+        use crate::grabs::GrabKind;
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+        match self.decoration_at(p) {
+            Some(DecorHit::Close(id)) => {
+                if let Some(t) = self.window_by_id(id).and_then(|w| w.toplevel().cloned()) {
+                    t.send_close();
+                }
+                return None;
+            }
+            Some(DecorHit::Title(id) | DecorHit::Tab(id)) => {
+                self.ws().focus(id);
+                self.apply_layout();
+                return (button == BTN_LEFT).then(|| self.move_grab_kind(id));
+            }
+            None => {}
+        }
+        if let Some(b) = self.ws_ref().boundary_at(p).filter(|_| button == BTN_LEFT) {
+            return Some(GrabKind::Boundary(b));
+        }
+        let window = self
+            .space
+            .element_under((p.0 as f64, p.1 as f64))
+            .map(|(w, _)| w.clone());
+        let id = window.as_ref().and_then(Quilti::window_id)?;
+        if let Some(w) = window {
+            self.focus_window(&w);
+        }
+        if !main_mod {
+            return None;
+        }
+        match button {
+            BTN_LEFT => Some(self.move_grab_kind(id)),
+            BTN_RIGHT => self.ws_ref().floating_rect(id).map(|start| GrabKind::ResizeFloat {
+                id,
+                start,
+                edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge::BottomRight,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Tiles are dragged onto other tiles; floating windows just move.
+    pub fn move_grab_kind(&self, id: quilti_layout::WindowId) -> crate::grabs::GrabKind {
+        match self.ws_ref().floating_rect(id) {
+            Some(start) => crate::grabs::GrabKind::MoveFloat { id, start },
+            None => crate::grabs::GrabKind::TileDrag { id },
+        }
+    }
+
+    /// Our decoration under `p`, unless a window's content covers it.
+    pub fn decoration_at(&self, p: (i32, i32)) -> Option<DecorHit> {
+        use quilti_layout::{Layer, TAB_BAR_HEIGHT};
+        let inside = |r: quilti_layout::Rect| p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom();
+        let ws = self.ws_ref();
+        let stacks = ws.stacks();
+        for pl in ws
+            .placements()
+            .iter()
+            .rev()
+            .filter(|pl| pl.layer != Layer::Hidden)
+        {
+            if let Some(stack) = stacks.iter().find(|s| s.windows.get(s.active) == Some(&pl.id))
+                && inside(stack.bar)
+            {
+                let n = stack.windows.len() as i32;
+                let i = ((p.0 - stack.bar.x) * n / stack.bar.w.max(1)).clamp(0, n - 1) as usize;
+                return Some(DecorHit::Tab(stack.windows[i]));
+            }
+            let r = pl.rect;
+            if self.has_title_bar(pl.id, pl.layer) {
+                let bar = quilti_layout::Rect::new(r.x, r.y, r.w, TAB_BAR_HEIGHT);
+                if inside(bar) {
+                    return Some(if p.0 >= r.right() - TAB_BAR_HEIGHT {
+                        DecorHit::Close(pl.id)
+                    } else {
+                        DecorHit::Title(pl.id)
+                    });
+                }
+            }
+            if inside(r) {
+                return None; // the window itself is on top here
+            }
+        }
+        None
     }
 
     pub fn do_action(&mut self, action: Action) {

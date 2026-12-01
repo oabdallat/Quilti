@@ -1,6 +1,7 @@
 mod backend;
 mod bindings;
 mod cli;
+mod grabs;
 mod handlers;
 mod input;
 mod ipc;

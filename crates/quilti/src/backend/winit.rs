@@ -45,6 +45,7 @@ pub fn init(state: &mut Quilti) -> anyhow::Result<()> {
     // KWin and other hosts grab Super shortcuts, so nested Quilti uses Alt.
     let nested_super = std::env::var("QUILTI_NESTED_MOD").is_ok_and(|m| m.eq_ignore_ascii_case("super"));
     state.bindings = crate::input::default_bindings(!nested_super);
+    state.nested = !nested_super;
 
     let damage_tracker = OutputDamageTracker::from_output(&output);
     state.output_changed();

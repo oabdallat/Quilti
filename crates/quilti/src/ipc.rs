@@ -69,7 +69,17 @@ pub struct TreeInfo {
     pub focused: Option<u64>,
     /// Text form of the split tree, e.g. `Row[1,Col[2,3]]`.
     pub layout: String,
+    /// Where a dragged tile would land, while dragging.
+    pub drop_preview: Option<RectInfo>,
     pub placements: Vec<PlacementInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RectInfo {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +101,14 @@ pub enum TestEvent {
         pressed: bool,
         #[serde(default)]
         mods: Vec<String>,
+    },
+    PointerMove {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        button: u32,
+        pressed: bool,
     },
 }
 
@@ -212,6 +230,18 @@ impl Quilti {
                                 self.run_key(cmd);
                             }
                         }
+                        TestEvent::PointerMove { x, y } => {
+                            self.pointer_move_to((x, y).into(), smithay::backend::input::InputTime::now());
+                        }
+                        TestEvent::Button { button, pressed } => {
+                            use smithay::backend::input::ButtonState;
+                            let state = if pressed {
+                                ButtonState::Pressed
+                            } else {
+                                ButtonState::Released
+                            };
+                            self.pointer_button(button, state, smithay::backend::input::InputTime::now());
+                        }
                     }
                 }
                 Reply::Ok
@@ -231,6 +261,12 @@ impl Quilti {
             tiling: ws.tiling(),
             focused: ws.focused().map(|id| id.0),
             layout: ws.describe(),
+            drop_preview: self.drop_preview.map(|r| RectInfo {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            }),
             placements: ws
                 .placements()
                 .into_iter()

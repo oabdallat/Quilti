@@ -320,6 +320,21 @@ impl Workspace {
         }
     }
 
+    /// Places a floating window (mouse move/resize).
+    pub fn set_floating_rect(&mut self, id: WindowId, rect: Rect) {
+        if let Some(f) = self.floating.iter_mut().find(|f| f.id == id) {
+            f.rect = Rect {
+                w: rect.w.max(1),
+                h: rect.h.max(1),
+                ..rect
+            };
+        }
+    }
+
+    pub fn floating_rect(&self, id: WindowId) -> Option<Rect> {
+        self.floating.iter().find(|f| f.id == id).map(|f| f.rect)
+    }
+
     /// Centres a floating window at `size` (used once a dialog's real size is known).
     pub fn center_floating(&mut self, id: WindowId, size: (i32, i32)) {
         let rect = self.centered(size);

@@ -192,6 +192,26 @@ impl Session {
         assert_eq!(reply, serde_json::json!("ok"), "test_input {events}");
     }
 
+    /// Moves the pointer to `from`, presses the left button, moves to `to` in
+    /// a few steps, releases.
+    pub fn drag(&self, from: (i32, i32), to: (i32, i32)) {
+        let mut events = vec![
+            serde_json::json!({"pointer_move": {"x": from.0, "y": from.1}}),
+            serde_json::json!({"button": {"button": 0x110, "pressed": true}}),
+        ];
+        for i in 1..=4 {
+            let x = from.0 + (to.0 - from.0) * i / 4;
+            let y = from.1 + (to.1 - from.1) * i / 4;
+            events.push(serde_json::json!({"pointer_move": {"x": x, "y": y}}));
+        }
+        events.push(serde_json::json!({"button": {"button": 0x110, "pressed": false}}));
+        self.input(Value::Array(events));
+    }
+
+    pub fn click(&self, at: (i32, i32)) {
+        self.drag(at, at);
+    }
+
     /// Presses and releases a key, e.g. `key("Left", &[])` or `key("x", &["super"])`.
     pub fn key(&self, keysym: &str, mods: &[&str]) {
         self.input(serde_json::json!([
