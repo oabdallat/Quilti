@@ -1,0 +1,183 @@
+//! Integration-test harness: runs a headless Quilti in a private runtime dir and
+//! talks to it over IPC.
+#![allow(dead_code)]
+
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+
+pub struct Session {
+    pub child: Child,
+    pub runtime_dir: tempfile::TempDir,
+    pub socket: String,
+    clients: Vec<Child>,
+}
+
+pub fn quilti_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_quilti"))
+}
+
+/// The test client lives in another crate of the workspace; build it once.
+pub fn testclient_bin() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-q", "-p", "quilti-testclient"])
+                .status()
+                .expect("running cargo build");
+            assert!(status.success(), "building quilti-testclient failed");
+            quilti_bin().with_file_name("quilti-testclient")
+        })
+        .clone()
+}
+
+impl Session {
+    pub fn start() -> Session {
+        Self::start_with(&["--socket", "quilti-test"])
+    }
+
+    pub fn start_with(args: &[&str]) -> Session {
+        let runtime_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(
+            runtime_dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let child = Command::new(quilti_bin())
+            .args(["--backend", "headless"])
+            .args(args)
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .env_remove("WAYLAND_DISPLAY")
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawning quilti");
+        let mut session = Session {
+            child,
+            runtime_dir,
+            socket: String::new(),
+            clients: vec![],
+        };
+        session.socket = session.wait_for_socket();
+        session
+    }
+
+    /// Waits until an IPC socket appears and returns the Wayland socket name.
+    fn wait_for_socket(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir(self.runtime_dir.path()) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if let Some(s) = name.strip_prefix("quilti-").and_then(|s| s.strip_suffix(".sock")) {
+                        return s.to_string();
+                    }
+                }
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("quilti exited early: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("quilti did not create its IPC socket");
+    }
+
+    pub fn ipc_path(&self) -> PathBuf {
+        self.runtime_dir
+            .path()
+            .join(format!("quilti-{}.sock", self.socket))
+    }
+
+    pub fn ipc(&self, req: Value) -> Value {
+        let mut s = UnixStream::connect(self.ipc_path()).expect("ipc connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(format!("{req}\n").as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let mut b = [0u8; 1];
+        while s.read(&mut b).unwrap() == 1 && b[0] != b'\n' {
+            out.push(b[0]);
+        }
+        serde_json::from_slice(&out).expect("ipc reply is json")
+    }
+
+    pub fn windows(&self) -> Vec<Value> {
+        self.ipc(serde_json::json!({"cmd": "get_windows"}))["windows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Polls `get_windows` until `pred` holds or `timeout` passes.
+    pub fn wait_for(&self, timeout: Duration, pred: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let w = self.windows();
+            if pred(&w) {
+                return w;
+            }
+            assert!(Instant::now() < deadline, "timed out; windows = {w:#?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn client(&mut self, args: &[&str]) -> u32 {
+        let child = Command::new(testclient_bin())
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawning test client");
+        let pid = child.id();
+        self.clients.push(child);
+        pid
+    }
+
+    pub fn kill_client(&mut self, pid: u32) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id() == pid) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn screenshot(&self, path: &Path) -> (u32, u32, Vec<u8>) {
+        let reply = self.ipc(serde_json::json!({"cmd": "screenshot", "path": path}));
+        assert_eq!(reply, serde_json::json!("ok"));
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+}
+
+pub fn pixel(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * img.0 + x) * 4) as usize;
+    [img.2[i], img.2[i + 1], img.2[i + 2], img.2[i + 3]]
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for c in &mut self.clients {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
