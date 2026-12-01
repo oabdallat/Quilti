@@ -385,7 +385,7 @@ mod tests {
         s.remove_output("eDP-1");
         assert!(s.is_parked(w(9)));
         assert_eq!(s.active_output(), None);
-        assert_eq!(s.focus_dir(Direction::Left), false, "no panic without outputs");
+        assert!(!s.focus_dir(Direction::Left), "no panic without outputs");
         s.add_output("DP-2", LEFT);
         let ws = s.desktop("DP-2").unwrap().workspace(4);
         assert!(ws.contains(w(9)) && ws.is_floating(w(9)));
